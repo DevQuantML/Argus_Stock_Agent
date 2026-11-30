@@ -220,7 +220,7 @@ async def _database_waking(_request: Request, exc: DatabaseUnavailable):
     retries by itself, showing "waking up" instead of an error."""
     return JSONResponse(
         status_code=503,
-        content={"error": "ARGUS's database is waking up — about 2 minutes.",
+        content={"error": "ARGUS's database is waking up — this can take up to 10 minutes.",
                  "code": "db_waking", "retry_after": exc.retry_after},
         headers={"Retry-After": str(exc.retry_after), "X-Argus-DB": "waking"},
     )
@@ -2236,7 +2236,7 @@ def _handle_telegram_reply(text: str) -> None:
     except DatabaseUnavailable:
         # The store call itself already asked Cloud SQL to start.
         notify_telegram("ARGUS's database is asleep and waking up — "
-                        "reply again in about 2 minutes.")
+                        "reply again in a few minutes (can take up to 10).")
     except Exception as exc:
         logger.error("telegram approve-by-reply failed (type=%s): %s",
                      type(exc).__name__, exc, exc_info=True)

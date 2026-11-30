@@ -213,7 +213,7 @@ function describe(status, body) {
    charge. In practice the page's own load (session check) wakes the database
    long before a paid run can start. */
 const DB_WAKE_RETRY_MS  = 10000;
-const DB_WAKE_GIVE_UP_MS = 4 * 60 * 1000;
+const DB_WAKE_GIVE_UP_MS = 12 * 60 * 1000;
 
 function isPaidRoute(path) {
   const bare = path.split('?')[0];

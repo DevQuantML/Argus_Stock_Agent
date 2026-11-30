@@ -5,15 +5,15 @@
    Version query on each import so a redeploy can never pair a fresh app.js
    with a stale cached sub-module. Bump together with the ?v= in index.html. */
 
-import * as api from './api.js?v=44';
-import { drawChart, makeResponsive } from './chart.js?v=44';
-import { renderMarkdown, escapeHtml } from './md.js?v=44';
-import * as prefs from './theme.js?v=44';
-import * as ui from './ui.js?v=44';
-import * as views from './views.js?v=44';
-import * as tour from './tour.js?v=44';
+import * as api from './api.js?v=45';
+import { drawChart, makeResponsive } from './chart.js?v=45';
+import { renderMarkdown, escapeHtml } from './md.js?v=45';
+import * as prefs from './theme.js?v=45';
+import * as ui from './ui.js?v=45';
+import * as views from './views.js?v=45';
+import * as tour from './tour.js?v=45';
 import { DISCLAIMER, FRESHNESS_NOTE, guestAllowanceLine, hrAllowanceLine,
-         hrRunToast } from './copy.js?v=44';
+         hrRunToast } from './copy.js?v=45';
 
 const $  = ui.$;
 const $$ = ui.$$;
@@ -1908,8 +1908,8 @@ let _dbWakeNotified = false;
 window.addEventListener('argus:db-waking', (e) => {
   if (_dbWakeNotified && e.detail.attempt > 1) return;
   _dbWakeNotified = true;
-  ui.toast('ARGUS was idle, so its database is waking up — about 2 minutes. '
-           + 'This page will carry on by itself.', 'info', 120000);
+  ui.toast('ARGUS was idle, so its database is waking up — this can take up to 10 minutes. '
+           + 'This page will carry on by itself.', 'info', 600000);
 });
 
 function wire() {
