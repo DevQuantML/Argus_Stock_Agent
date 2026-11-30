@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=43';
-import { renderMarkdown, escapeHtml } from './md.js?v=43';
-import * as ui from './ui.js?v=43';
-import * as prefs from './theme.js?v=43';
-import { DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=43';
+import * as api from './api.js?v=44';
+import { renderMarkdown, escapeHtml } from './md.js?v=44';
+import * as ui from './ui.js?v=44';
+import * as prefs from './theme.js?v=44';
+import { DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=44';
 
 const $ = ui.$;
 const el = ui.el;

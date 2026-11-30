@@ -205,6 +205,32 @@ function describe(status, body) {
   return new ApiError(server || `Request failed (${status}).`, { status, kind: 'server', code });
 }
 
+/* The database behind ARGUS sleeps when nobody has used it for a while (see
+   db_power.py). The first request after a sleep gets 503 + X-Argus-DB: waking
+   while Cloud SQL starts — about two minutes. Everything except the paid
+   research routes is simply retried until it lands, with a notice shown once.
+   Paid routes are never replayed behind the user's back: a replay is a second
+   charge. In practice the page's own load (session check) wakes the database
+   long before a paid run can start. */
+const DB_WAKE_RETRY_MS  = 10000;
+const DB_WAKE_GIVE_UP_MS = 4 * 60 * 1000;
+
+function isPaidRoute(path) {
+  const bare = path.split('?')[0];
+  if (bare.startsWith('/api/byok/') || bare.startsWith('/api/model-court/')) return true;
+  return bare.startsWith('/api/research/') && !bare.endsWith('/history');
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); },
+                              { once: true });
+    }
+  });
+}
+
 async function request(path, { method = 'GET', body = null, signal = null, headers: extra = null } = {}) {
   const headers = { ...(extra || {}) };
 
@@ -220,15 +246,28 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
   }
 
   let res;
-  try {
-    res = await fetch(path, opts);
-  } catch (err) {
-    // An aborted fetch rejects here too — without this it would surface as
-    // "cannot reach the server", which is a lie when the user hit Stop.
-    if (err && err.name === 'AbortError') {
+  const startedAt = Date.now();
+  let wakeAttempt = 0;
+  for (;;) {
+    try {
+      res = await fetch(path, opts);
+    } catch (err) {
+      // An aborted fetch rejects here too — without this it would surface as
+      // "cannot reach the server", which is a lie when the user hit Stop.
+      if (err && err.name === 'AbortError') {
+        throw new ApiError('Cancelled.', { kind: 'aborted' });
+      }
+      throw new ApiError('Cannot reach the server. Is uvicorn still running?', { kind: 'network' });
+    }
+    const waking = res.status === 503 && res.headers.get('X-Argus-DB') === 'waking';
+    if (!waking || isPaidRoute(path) || Date.now() - startedAt > DB_WAKE_GIVE_UP_MS) break;
+    wakeAttempt += 1;
+    window.dispatchEvent(new CustomEvent('argus:db-waking', { detail: { attempt: wakeAttempt } }));
+    try {
+      await sleepAbortable(DB_WAKE_RETRY_MS, signal);
+    } catch {
       throw new ApiError('Cancelled.', { kind: 'aborted' });
     }
-    throw new ApiError('Cannot reach the server. Is uvicorn still running?', { kind: 'network' });
   }
 
   let data = null;
