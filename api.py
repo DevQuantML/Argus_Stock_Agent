@@ -79,8 +79,10 @@ if os.getenv("DATABASE_URL"):
     import store_postgres
     sys.modules["store"] = store_postgres
 
+import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
+from db_power import DatabaseUnavailable
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
@@ -166,6 +168,13 @@ if not os.getenv("AGENT_SECRET") or os.getenv("AGENT_SECRET") == ENV_PLACEHOLDER
 
 try:
     store.bootstrap()
+except DatabaseUnavailable:
+    # DB_AUTOSLEEP mode, database stopped: start anyway. The first request
+    # that needs it asks Cloud SQL to start, and the first connection that
+    # succeeds creates the schema and seeds (store_postgres._connect()).
+    # Deliberately does NOT wake the database — Cloud Scheduler's idle check
+    # cold-starts this process every few minutes and must not undo the sleep.
+    logger.warning("startup: database is asleep (DB_AUTOSLEEP) — continuing without it")
 except Exception as _bootstrap_exc:
     # A failure here means the DB cannot be created or opened. uvicorn would
     # otherwise surface a raw SQLite traceback buried in its import output.
@@ -203,6 +212,19 @@ app = FastAPI(
     version="1.0.0",
     lifespan=_lifespan,
 )
+
+@app.exception_handler(DatabaseUnavailable)
+async def _database_waking(_request: Request, exc: DatabaseUnavailable):
+    """The database is asleep and a start has been requested. 503 + Retry-After
+    + X-Argus-DB: the browser (static/js/api.js) recognises the header and
+    retries by itself, showing "waking up" instead of an error."""
+    return JSONResponse(
+        status_code=503,
+        content={"error": "ARGUS's database is waking up — this can take up to 10 minutes.",
+                 "code": "db_waking", "retry_after": exc.retry_after},
+        headers={"Retry-After": str(exc.retry_after), "X-Argus-DB": "waking"},
+    )
+
 
 # ── No CORS, deliberately ─────────────────────────────────────────────────
 # There was a CORSMiddleware here with allow_origins=["*"]. That is a data
@@ -1196,6 +1218,8 @@ def api_portfolio():
             "timestamp": datetime.now().isoformat(),
         }
 
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001
         logger.debug("api_portfolio: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -1236,6 +1260,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
         except Exception as exc:  # noqa: BLE001
             logger.warning("api_research: history save failed (type=%s)", type(exc).__name__)
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_research: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -1524,6 +1550,8 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
         except Exception as exc:  # noqa: BLE001
             logger.warning("api_research_synthesis: history save failed (type=%s)", type(exc).__name__)
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_research_synthesis: error (type=%s): %s", type(exc).__name__, exc)
         _refund_if_free(ctx, sym, "synthesis", None)
@@ -1903,6 +1931,8 @@ def api_model_court(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("api_model_court: history save failed (type=%s)", type(exc).__name__)
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001 — type only, matching /api/byok/*'s own reasoning:
         # two different callers' money on this one request, not just one.
         logger.debug("api_model_court: error (type=%s)", type(exc).__name__)
@@ -2132,6 +2162,8 @@ def api_access_request(body: AccessRequestBody, background_tasks: BackgroundTask
 
     try:
         outcome, is_new = store.create_access_request(email, norm, body.note or "")
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_access_request: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2201,10 +2233,46 @@ def _handle_telegram_reply(text: str) -> None:
             f"Approved {req['email']}.\nKey: {raw}\nExpires: {expires.isoformat()}\n"
             "Shown once, here — deliver it to them yourself."
         )
+    except DatabaseUnavailable:
+        # The store call itself already asked Cloud SQL to start.
+        notify_telegram("ARGUS's database is asleep and waking up — "
+                        "reply again in a few minutes (can take up to 10).")
     except Exception as exc:
         logger.error("telegram approve-by-reply failed (type=%s): %s",
                      type(exc).__name__, exc, exc_info=True)
         notify_telegram(f"Approving {norm} failed — check server logs.")
+
+
+# ── Internal — Cloud Scheduler idle check ──────────────────────────────────
+# Fired every few minutes by Cloud Scheduler with an X-Idle-Token header. Puts
+# the database to sleep once nobody has used it for DB_IDLE_MINUTES. Inert
+# (404) unless DB_AUTOSLEEP is on AND IDLE_CHECK_TOKEN matches — a wrong or
+# missing token looks the same as no route at all.
+
+@app.post("/internal/idle-check", include_in_schema=False)
+def internal_idle_check(x_idle_token: str | None = Header(default=None)):
+    expected = os.getenv("IDLE_CHECK_TOKEN") or ""
+    if (not db_power.enabled() or not expected or not x_idle_token
+            or not hmac.compare_digest(x_idle_token.encode("utf-8"),
+                                       expected.encode("utf-8"))):
+        return JSONResponse(status_code=404, content={"error": "not found"})
+
+    if db_power.policy() != "ALWAYS":
+        # Already stopped (or the Admin API is unreachable): nothing to do,
+        # and crucially nothing that touches — or wakes — the database.
+        return {"action": "none", "reason": "not running"}
+    try:
+        probe = store.idle_probe()
+    except DatabaseUnavailable:
+        return {"action": "none", "reason": "starting or unreachable"}
+
+    verdict = db_power.decide_idle(probe["last_active"], probe["uptime"],
+                                   time.time(), db_power.idle_minutes())
+    if verdict != "stop":
+        return {"action": "keep"}
+    store.close_connection()
+    ok = db_power.sleep_now()
+    return {"action": "stopped" if ok else "stop_failed"}
 
 
 # ── Admin — owner only ─────────────────────────────────────────────────────
@@ -2215,6 +2283,8 @@ def api_admin_requests(status: str = None):
     hidden, a misclicked DENY becomes an invisible permanent block."""
     try:
         return {"requests": store.list_access_requests(status)}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_requests: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2235,6 +2305,8 @@ def api_admin_approve(req_id: int):
         return {"ok": True, "guest_key": raw, "key_id": key_id,
                 "expires_at": expires.isoformat(),
                 "request": store.get_access_request(req_id)}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_approve: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2246,6 +2318,8 @@ def api_admin_deny(req_id: int):
         if not store.decide_access_request(req_id, "denied"):
             return JSONResponse(status_code=404, content={"error": "no such request"})
         return {"ok": True}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_deny: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2260,6 +2334,8 @@ def api_admin_reopen(req_id: int):
             return JSONResponse(status_code=404,
                                 content={"error": "no denied request with that id"})
         return {"ok": True}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_reopen: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2270,6 +2346,8 @@ def api_admin_guest_keys():
     """Issued keys. Never includes key_hash — only the short display prefix."""
     try:
         return {"keys": store.list_guest_keys()}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_guest_keys: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2282,6 +2360,8 @@ def api_admin_revoke(key_id: int):
             return JSONResponse(status_code=404,
                                 content={"error": "no active key with that id"})
         return {"ok": True}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_revoke: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2312,6 +2392,8 @@ def api_admin_hr_key():
                        "runs_left": store.HR_RUN_BUDGET, "exhausted": False,
                        "revoked": False, "slots": []})
         return {"key": key, "usage": usage}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_hr_key: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2336,6 +2418,8 @@ def api_admin_hr_key_reset():
             return {"ok": True, "reset": False}
         store.reset_hr_budget(row["id"])
         return {"ok": True, "reset": True, "usage": store.hr_usage(row["id"])}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_hr_key_reset: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2352,6 +2436,8 @@ def api_admin_revoke_all():
     """
     try:
         return {"ok": True, "revoked": store.revoke_all_guest_access()}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_revoke_all: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2373,6 +2459,8 @@ def api_admin_revoke_owner(request: Request):
         if not token:
             return JSONResponse(status_code=401, content={"error": "no active session"})
         return {"ok": True, "revoked": store.revoke_other_owner_sessions(token)}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_revoke_owner: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2398,6 +2486,8 @@ def api_profile_get():
 def api_profile_save(body: ProfileBody):
     try:
         return {"profile": store.save_profile(body.model_dump())}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001
         logger.debug("api_profile_save: (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2640,6 +2730,8 @@ def api_portfolio_analytics():
         return {"positions": rows, "totals": totals, "xirr": rate, "xirr_note": note,
                 "undated": undated, "timestamp": datetime.now().isoformat()}
 
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001
         logger.debug("api_portfolio_analytics: (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
@@ -2670,6 +2762,8 @@ def api_outlook_run():
             return result
         store.save_outlook(result)
         return {"outlook": store.get_outlook()}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001
         logger.debug("api_outlook_run: (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})

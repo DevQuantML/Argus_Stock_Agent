@@ -46,3 +46,8 @@ jobs:
       - run: python scripts/verify_postgres_store.py
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      # The sleep/wake path. Its Postgres half needs the same service container
+      # as the line above; the Cloud SQL Admin API is faked, so no credentials.
+      - run: python scripts/verify_db_power.py
+        env:
+          DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres

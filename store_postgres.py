@@ -45,13 +45,16 @@ import logging
 import os
 import secrets
 import threading
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import psycopg2
 import psycopg2.extras
 
+import db_power
 from config import MY_PORTFOLIO, WATCHLIST
+from db_power import DatabaseUnavailable
 from tools.validator import validate_ticker
 
 logger = logging.getLogger(__name__)
@@ -192,8 +195,53 @@ RESEARCH_HISTORY_LIMIT = 20
 _now = lambda: datetime.now(timezone.utc).isoformat()
 
 
+# ── Connection lifecycle ──────────────────────────────────────────────────
+# Everything below is inert unless db_power.enabled() (DB_AUTOSLEEP=1): the
+# default behaviour — one connection, raw psycopg2 errors — is unchanged.
+
+_last_ok = 0.0        # monotonic time _conn was last confirmed usable
+_last_touch = 0.0     # monotonic time the last_active marker was last written
+_seed_done = False    # config seed data applied on THIS process's first connect
+_PING_AFTER = 20.0    # re-check a connection that has been idle this long
+_TOUCH_EVERY = 60.0   # write the last_active marker at most this often
+_CONNECT_TIMEOUT = 5  # seconds — only applied in DB_AUTOSLEEP mode
+
+
+def _reset_conn() -> None:
+    """Drop the shared connection so the next _connect() builds a fresh one.
+    Caller holds _lock (or is the single-threaded startup path)."""
+    global _conn, _last_touch
+    old, _conn = _conn, None
+    _last_touch = 0.0   # a brand-new connection always records activity at once
+    if old is not None:
+        try:
+            old.close()
+        except Exception:  # noqa: BLE001 — already broken; nothing to salvage
+            pass
+
+
+def _safe_rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except psycopg2.Error:
+        pass  # dead connection — the next _connect() replaces it
+
+
 def _connect():
-    global _conn
+    global _conn, _last_ok, _seed_done
+    if _conn is not None:
+        if _conn.closed:
+            _reset_conn()
+        elif db_power.enabled() and time.monotonic() - _last_ok > _PING_AFTER:
+            # A stopped-and-restarted database leaves this connection dead
+            # without Python noticing. One cheap round trip here means the
+            # first request after a wake reconnects instead of failing.
+            try:
+                with _conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                _conn.rollback()
+            except psycopg2.Error:
+                _reset_conn()
     if _conn is None:
         if not DATABASE_URL:
             raise RuntimeError(
@@ -201,38 +249,104 @@ def _connect():
                 "this module should only ever be reached via the "
                 "sys.modules seam in api.py, which only fires when it is."
             )
-        conn = psycopg2.connect(
-            DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor
-        )
+        kwargs = {"connect_timeout": _CONNECT_TIMEOUT} if db_power.enabled() else {}
+        try:
+            conn = psycopg2.connect(
+                DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor, **kwargs
+            )
+        except psycopg2.OperationalError as exc:
+            if db_power.enabled():
+                raise DatabaseUnavailable() from exc
+            raise
         conn.autocommit = False
-        with conn.cursor() as cur:
-            cur.execute(_SCHEMA)
-            # This file has no _migrate() — CREATE TABLE IF NOT EXISTS ships
-            # every table in its final shape on a fresh database, per this
-            # module's own docstring. But guest_keys.role is a column added
-            # to a table that may already exist on a live Cloud SQL instance
-            # from before this change, and IF NOT EXISTS on CREATE TABLE is a
-            # no-op against an existing table — the one gap that comment
-            # doesn't cover. ADD COLUMN IF NOT EXISTS is native Postgres
-            # syntax (no try/except needed, unlike SQLite's ALTER TABLE),
-            # but the CHECK constraint that binds a value set has to be
-            # added separately and IS NOT idempotent, so it is wrapped in a
-            # SAVEPOINT and any "already exists" failure is swallowed —
-            # exactly the store.py migration's own "duplicate column name
-            # only ever means it's already there" reasoning, one guard
-            # later in the DDL.
-            cur.execute("ALTER TABLE guest_keys ADD COLUMN IF NOT EXISTS "
-                        "role TEXT NOT NULL DEFAULT 'guest'")
-            cur.execute("SAVEPOINT add_role_check")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_SCHEMA)
+                # This file has no _migrate() — CREATE TABLE IF NOT EXISTS ships
+                # every table in its final shape on a fresh database, per this
+                # module's own docstring. But guest_keys.role is a column added
+                # to a table that may already exist on a live Cloud SQL instance
+                # from before this change, and IF NOT EXISTS on CREATE TABLE is a
+                # no-op against an existing table — the one gap that comment
+                # doesn't cover. ADD COLUMN IF NOT EXISTS is native Postgres
+                # syntax (no try/except needed, unlike SQLite's ALTER TABLE),
+                # but the CHECK constraint that binds a value set has to be
+                # added separately and IS NOT idempotent, so it is wrapped in a
+                # SAVEPOINT and any "already exists" failure is swallowed —
+                # exactly the store.py migration's own "duplicate column name
+                # only ever means it's already there" reasoning, one guard
+                # later in the DDL.
+                cur.execute("ALTER TABLE guest_keys ADD COLUMN IF NOT EXISTS "
+                            "role TEXT NOT NULL DEFAULT 'guest'")
+                cur.execute("SAVEPOINT add_role_check")
+                try:
+                    cur.execute("ALTER TABLE guest_keys ADD CONSTRAINT "
+                                "guest_keys_role_check CHECK (role IN ('guest','hr'))")
+                    cur.execute("RELEASE SAVEPOINT add_role_check")
+                except psycopg2.Error:
+                    cur.execute("ROLLBACK TO SAVEPOINT add_role_check")
+                # Seeding lives here, not only in bootstrap(): with the
+                # database allowed to sleep, process start-up can happen while
+                # it is down, and the first connection that DOES succeed must
+                # still seed. A no-op on every database that is already seeded.
+                if not _seed_done:
+                    _seed(cur)
+            conn.commit()
+            _seed_done = True
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             try:
-                cur.execute("ALTER TABLE guest_keys ADD CONSTRAINT "
-                            "guest_keys_role_check CHECK (role IN ('guest','hr'))")
-                cur.execute("RELEASE SAVEPOINT add_role_check")
-            except psycopg2.Error:
-                cur.execute("ROLLBACK TO SAVEPOINT add_role_check")
-        conn.commit()
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if db_power.enabled():
+                raise DatabaseUnavailable() from exc
+            raise
         _conn = conn
+    _last_ok = time.monotonic()
     return _conn
+
+
+def _touch(conn) -> None:
+    """Record 'the database was just used' so the idle check can tell. Rides
+    inside the caller's transaction, at most once a minute."""
+    global _last_touch
+    if not db_power.enabled():
+        return
+    now = time.monotonic()
+    if _last_touch and now - _last_touch < _TOUCH_EVERY:
+        return
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO meta (key, value) VALUES (%s,%s) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            ("last_active", repr(time.time())),
+        )
+    _last_touch = now
+
+
+@contextmanager
+def _txn_locked():
+    with _lock:
+        conn = _connect()
+        try:
+            yield conn
+            _touch(conn)
+            conn.commit()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            if conn.closed:
+                # The connection itself is gone (database stopped or restarted
+                # mid-flight) — as opposed to a statement-level error such as
+                # a cancelled query, which is an OperationalError too but
+                # leaves the connection perfectly usable.
+                _reset_conn()
+                if db_power.enabled():
+                    raise DatabaseUnavailable() from exc
+                raise
+            _safe_rollback(conn)
+            raise
+        except Exception:
+            _safe_rollback(conn)
+            raise
 
 
 @contextmanager
@@ -247,19 +361,55 @@ def _txn():
     aborted" state for the next, unrelated request. `_rows`/`_exec` are
     themselves built on this.
 
+    When the database is asleep (DB_AUTOSLEEP mode), the request that needed
+    it raises DatabaseUnavailable AFTER `_lock` is released, having asked
+    Cloud SQL to start. api.py turns that into a 503 the browser retries.
+
     THREADING NOTE, same as store.py's: _lock is a plain, non-reentrant
     threading.Lock. Nothing here may nest a second `with _txn():` or a raw
     `with _lock:` inside a block already holding one — that deadlocks the
     first request that reaches it.
     """
+    try:
+        with _txn_locked() as conn:
+            yield conn
+    except DatabaseUnavailable:
+        db_power.request_wake()   # outside _lock: this makes an HTTP call
+        raise
+
+
+def close_connection() -> None:
+    """Close the shared connection — called just before the database is put
+    to sleep, so this process does not hold a socket to a stopped instance."""
+    with _lock:
+        _reset_conn()
+
+
+def idle_probe() -> dict:
+    """Read-only look at how idle the database is, for POST /internal/idle-check.
+
+    Deliberately NOT built on _txn(): it must never write the last_active
+    marker (that would make every check count as activity) and must never
+    ask for a wake. Raises DatabaseUnavailable if the database is unreachable.
+    Returns {"last_active": epoch seconds | None, "uptime": seconds}.
+    """
     with _lock:
         conn = _connect()
         try:
-            yield conn
-            conn.commit()
-        except Exception:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM meta WHERE key = %s", ("last_active",))
+                row = cur.fetchone()
+                cur.execute("SELECT EXTRACT(EPOCH FROM (now() - pg_postmaster_start_time())) AS up")
+                uptime = float(cur.fetchone()["up"])
             conn.rollback()
-            raise
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            _reset_conn()
+            raise DatabaseUnavailable() from exc
+    try:
+        last = float(row["value"]) if row else None
+    except (TypeError, ValueError):
+        last = None
+    return {"last_active": last, "uptime": uptime}
 
 
 def _rows(sql: str, args: tuple = ()) -> list[dict]:
@@ -285,11 +435,13 @@ def _loads(s: str, fallback):
 
 # ── Bootstrap ─────────────────────────────────────────────────────────────
 
-def bootstrap() -> None:
-    """Seed positions/watchlist from config on first run only. See store.py's
-    identical docstring — behaviour is unchanged, only the SQL dialect is."""
-    _connect()
-    if _rows("SELECT value FROM meta WHERE key = %s", ("seeded",)):
+def _seed(cur) -> None:
+    """Seed positions/watchlist from config on first run only (see
+    bootstrap()). Runs on the caller's cursor so it can be used from inside
+    _connect(), which already holds _lock — going through _exec() there would
+    deadlock on the non-reentrant lock."""
+    cur.execute("SELECT value FROM meta WHERE key = %s", ("seeded",))
+    if cur.fetchone():
         return
 
     for ticker, cfg in MY_PORTFOLIO.items():
@@ -298,7 +450,7 @@ def bootstrap() -> None:
         except ValueError:
             logger.warning("bootstrap: skipping invalid portfolio ticker %r", ticker)
             continue
-        _exec(
+        cur.execute(
             """INSERT INTO positions
                (ticker, shares, avg_cost, buy_date, stop_loss, trim_at, tranches, thesis, sector)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
@@ -315,7 +467,7 @@ def bootstrap() -> None:
         except ValueError:
             logger.warning("bootstrap: skipping invalid watchlist ticker %r", ticker)
             continue
-        _exec(
+        cur.execute(
             """INSERT INTO watchlist
                (ticker, note, tranches, brent_gated, exchange, sector, added_at)
                VALUES (%s,%s,%s,%s,%s,%s,%s)
@@ -325,13 +477,26 @@ def bootstrap() -> None:
              cfg.get("sector") or "", _now()),
         )
 
-    _exec(
+    cur.execute(
         """INSERT INTO meta (key, value) VALUES (%s,%s)
            ON CONFLICT (key) DO UPDATE SET value = excluded.value""",
         ("seeded", _now()),
     )
     logger.info("store_postgres: seeded %d positions, %d watchlist entries from config",
                 len(MY_PORTFOLIO), len(WATCHLIST))
+
+
+def bootstrap() -> None:
+    """Connect, ensure the schema, and seed positions/watchlist from config on
+    first run only. See store.py's identical docstring — behaviour is
+    unchanged, only the SQL dialect is. (The seed itself now runs inside
+    _connect(), so it also happens on the first connection after a start-up
+    that found the database asleep.)
+
+    In DB_AUTOSLEEP mode this raises DatabaseUnavailable when the database is
+    stopped; api.py treats that as non-fatal at start-up."""
+    with _lock:
+        _connect()
 
 
 # ── Positions ─────────────────────────────────────────────────────────────

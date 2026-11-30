@@ -46,6 +46,8 @@ store.py                      SQLite — positions, watchlist, sessions, profile
                               guest keys + dive budget, access requests. The
                               default backend for local dev and every free
                               harness; never edited or replaced.
+db_power.py                   OPT-IN: start/stop the Cloud SQL instance (sleep when idle,
+                              wake on demand) via the Admin API; stdlib only
 store_postgres.py             Cloud SQL sibling of store.py, same public
                               surface, only reached when DATABASE_URL is set
                               (Cloud Run deploy) — see the sys.modules gotcha
@@ -1094,3 +1096,36 @@ metrics back is correct behaviour), **True asserts** the converted DCF, the
 FCF yield scale, and that `sources.dcf.fx` records the rate. Do not collapse
 those three into a boolean; a plain truth test either goes flaky on an
 upstream outage or goes blind to the regression.
+
+## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
+
+Off unless `DB_AUTOSLEEP=1` **and** `DB_AUTOSLEEP_INSTANCE` are set. Everything
+below is inert otherwise, and `store.py` (SQLite) is untouched.
+
+- **"Stopped" means `settings.activationPolicy == NEVER`.** `db_power.py` flips
+  that through the Cloud SQL Admin API as the Cloud Run service account.
+- **Waking happens only on the request path** (`store_postgres._txn`), never at
+  start-up and never in the idle check. Cloud Scheduler cold-starts this
+  process every few minutes; if start-up woke the database the sleep would be
+  undone each time. `verify_db_power.py` asserts start-up makes zero Admin API
+  calls.
+- **A request that needs the sleeping database** raises `DatabaseUnavailable`
+  *after* `_lock` is released (the wake is an HTTP call), and `api.py` answers
+  `503` + `Retry-After` + `X-Argus-DB: waking`. `static/js/api.js` retries on
+  that header — **except paid research routes**, which are never replayed
+  (a replay is a second charge).
+- **Every broad `except Exception` around a store call in `api.py` must
+  re-raise `DatabaseUnavailable` first**, or the browser sees a generic 500
+  instead of a retryable 503. The three "save research history" handlers are
+  the deliberate exception: a failed save must never discard a paid result.
+- **Idle rule** (`db_power.decide_idle`): stop only if nobody used the database
+  for `DB_IDLE_MINUTES` **and** the database itself has been up that long. The
+  second clause stops an idle check landing between a wake and the visitor's
+  first retry from putting it straight back to sleep.
+- **Activity marker**: `meta.last_active`, written inside normal transactions
+  at most once a minute. `idle_probe()` reads it without writing, so the check
+  never counts as activity.
+- **One shared connection** is re-validated after 20 s idle and dropped when
+  the server has gone, so a stop/start never leaves a dead socket behind.
+- **Undo, any time:** set the instance's activation policy back to `ALWAYS`
+  (console: Cloud SQL -> argus-db -> Start), then unset `DB_AUTOSLEEP`.
