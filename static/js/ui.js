@@ -34,10 +34,6 @@ function inCurrency(number, currency) {
   return sym ? sym + number : `${number} ${currency}`;
 }
 
-/* The currency a sum over these rows is in: null when they differ. */
-export const sharedCurrency = (rows) =>
-  (rows.every(r => r.currency === rows[0].currency) && rows[0]?.currency) || null;
-
 export function money(v, currency) {
   const n = num(v);
   if (n === null) return '—';
@@ -500,17 +496,11 @@ export function renderWatchFooter(rows, totals) {
   }
 
   const pnl = $('watch-pnl');
-  // The totals cover the priced holdings only: with none, there is no figure.
-  const priced = rows.filter(r => r.held && r.last !== null);
-  if (pnl && (!totals || !priced.length)) {   // nor is one left from an earlier book
-    pnl.textContent = '—';
-    pnl.className = 'tabnum dim';
-  } else if (pnl) {
-    const v = num(totals.unrealized_pnl);
-    const p = num(totals.unrealized_pnl_pct);
+  if (pnl) {
+    const v = num(totals?.unrealized_pnl);   // null when no holding was counted
     pnl.textContent = v === null ? '—'
-      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v), sharedCurrency(priced))} (${pct(p)})`;
-    pnl.className = `tabnum ${tone(v)}`;
+      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v), totals.currency)} (${pct(totals.unrealized_pnl_pct)})`;
+    pnl.className = `tabnum ${v === null ? 'dim' : tone(v)}`;
   }
 }
 

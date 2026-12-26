@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -589,7 +590,7 @@ def main():
             check(f"Yahoo {how}: only the market figures are missing, and the row says why",
                   (row["price"], held.get("unrealized_pnl_pct", 0), held.get("distance_to_stop", 0),
                    bool(row.get("error")), body["totals"]["market_value"]),
-                  (None, None, None, True, 0.0))
+                  (None, None, None, True, None))
         # The average cost is shown beside the currency, so a price that did not
         # load must not leave the row saying dollars: the holding may be in pence.
         def held_rows():
@@ -611,6 +612,7 @@ def main():
                 rows = held_rows()
             check(f"a lookup that {how}: portfolio and analytics rows say currency {want}",
                   [r.get("currency", "not said") for r in rows], [want] * 2)
+        _check_portfolio_totals(api, auth_client)
         auth_client.delete("/api/session")  # do not leak a live session into section 7
     finally:
         if prev_secret is None:
@@ -1433,6 +1435,140 @@ def oil_price_cache():
             check("...and was tried once", len(looked) - before, 1)
     finally:
         oil_price._last = None
+
+
+def _check_portfolio_totals(api, owner):
+    """Totals over holdings quoted in different currencies. The prices and the
+    exchange rates are made up, so the numbers below are worked out by hand."""
+    import store
+    from tools import fx
+    from tools.xirr import xirr
+
+    #                  shares, cost, price, quoted in, bought
+    aapl     = {"AAPL": (100, 200.0, 250.0, "USD", "2024-01-02")}
+    tesco    = {"TSCO.L": (100, 300.0, 537.0, "GBp", "2024-06-03")}
+    reliance = {"RELIANCE.NS": (10, 1000.0, 1228.8, "INR", "2025-01-06")}
+    mixed    = {**aapl, **tesco, **reliance}
+    rates    = {"GBP": 1.35, "INR": 0.011}
+
+    def ask(held, rates, rate=None):
+        """(/api/portfolio, /api/portfolio/analytics, the rates looked up)."""
+        looked_up = []
+
+        def one_rate(src, dst):
+            looked_up.append((src, dst))
+            return {"rate": rates[src]} if src in rates and dst == "USD" else None
+
+        book = {t: {"shares": n, "avg_cost": cost, "buy_date": bought, "stop_loss": None,
+                    "trim_at": None, "tranches": [], "thesis": None, "sector": None}
+                for t, (n, cost, _price, _ccy, bought) in held.items()}
+        api._rate_limit_store.clear()  # these calls are not the limiter's test
+        with mock.patch.object(store, "positions", lambda: book), \
+                mock.patch.object(fx, "rate", rate or one_rate), \
+                mock.patch.object(api, "get_brent_signal", lambda: {"error": "x"}), \
+                mock.patch.object(api, "get_price_and_fundamentals", lambda t: {
+                    "ticker": t, "name": "Fake Co", "price": held[t][2], "currency": held[t][3]}):
+            answers = [owner.get(path).json() for path in ("/api/portfolio", "/api/portfolio/analytics")]
+        return *answers, looked_up
+
+    def sums(portfolio, analytics):
+        """Both routes' totals, in one order: cost, value, profit, %, then what they cover."""
+        return [[(body.get("totals") or {}).get(k, "not said") for k in (
+                    cost, "market_value", "unrealized_pnl", "unrealized_pnl_pct",
+                    "currency", "converted", "left_out")]
+                for body, cost in ((portfolio, "cost_basis"), (analytics, "invested"))]
+
+    def column(analytics, name):
+        return [r.get(name, "not said") for r in analytics["positions"]]
+
+    # In dollars:   cost                        value
+    #   AAPL        100 x 200        = 20000    100 x 250            = 25000
+    #   TSCO.L      GBP 300 x 1.35   =   405    GBP 537 x 1.35       =   724.95
+    #   RELIANCE.NS INR 10000 x .011 =   110    INR 12288 x .011     =   135.168
+    #   total                          20515                           25860.118
+    # Profit 5345.118, which is 26.05% of 20515.
+    portfolio, analytics, looked_up = ask(mixed, rates)
+    check("a book in three currencies: both routes add it up in dollars",
+          sums(portfolio, analytics), [[20515.0, 25860.12, 5345.12, 26.05, "USD", True, []]] * 2)
+    # 25000, 724.95 and 135.168 over 25860.118. Rounding may cost 0.005 a row.
+    check("...each weight is the holding's share of that total",
+          column(analytics, "weight_pct"), [96.67, 2.8, 0.52])
+    check("...and they add up to 100",
+          abs(sum(w for w in column(analytics, "weight_pct") if w != "not said") - 100) <= 0.015, True)
+    # Profits of 5000, 319.95 and 25.168 over 20515.
+    check("...each contribution is its share of the cost",
+          column(analytics, "contribution_pct"), [24.37, 1.56, 0.12])
+    check("...a row keeps its own currency",
+          [[r[k] for k in ("currency", "cost_basis", "market_value", "pnl", "pnl_pct")]
+           for r in analytics["positions"]],
+          [["USD", 20000.0, 25000.0, 5000.0, 25.0], ["GBp", 30000.0, 53700.0, 23700.0, 79.0],
+           ["INR", 10000.0, 12288.0, 2288.0, 22.88]])
+    today = datetime.now().date()
+    want = xirr([(date(2024, 1, 2), -20000.0), (date(2024, 6, 3), -405.0),
+                 (date(2025, 1, 6), -110.0), (today, 25860.118)])
+    check("...and XIRR is worked out from the same dollars", (analytics["xirr"], want is None), (want, False))
+    check("...with one lookup of each rate a request, and none for the dollar",
+          sorted(looked_up), [("GBP", "USD")] * 2 + [("INR", "USD")] * 2)
+
+    # Without the rupee: cost 20405, value 25724.95, profit 5319.95 = 26.07%.
+    portfolio, analytics, _ = ask(mixed, {"GBP": 1.35})
+    check("a holding whose rate did not load is named and left out of the sums",
+          sums(portfolio, analytics),
+          [[20405.0, 25724.95, 5319.95, 26.07, "USD", True, ["RELIANCE.NS"]]] * 2)
+    check("...its row keeps its own figures, with no weight or contribution",
+          [analytics["positions"][2].get(k, "not said") for k in (
+              "cost_basis", "market_value", "pnl", "pnl_pct", "weight_pct", "contribution_pct")],
+          [10000.0, 12288.0, 2288.0, 22.88, None, None])
+    check("...and the other weights add up to 100", column(analytics, "weight_pct"), [97.18, 2.82, None])
+    want = xirr([(date(2024, 1, 2), -20000.0), (date(2024, 6, 3), -405.0), (today, 25724.95)])
+    check("...XIRR leaves it out too, and does not ask for its buy date",
+          (analytics["xirr"], analytics["xirr_note"], analytics["undated"]), (want, None, []))
+
+    # Cost 20000 + 4000, value 25000 + 4205: profit 5205 = 21.69%.
+    portfolio, analytics, looked_up = ask(
+        {**aapl, "MSFT": (10, 400.0, 420.5, "USD", None)}, rates)
+    check("an all-dollar book adds up as it is",
+          sums(portfolio, analytics), [[24000.0, 29205.0, 5205.0, 21.69, "USD", False, []]] * 2)
+    check("...without looking up a rate", looked_up, [])
+    check("...with the weights it always had", column(analytics, "weight_pct"), [85.6, 14.4])
+
+    # Pounds: cost 300 + 35, value 537 + 40: profit 242 = 72.24%.
+    portfolio, analytics, looked_up = ask({**tesco, "VOD.L": (50, 70.0, 80.0, "GBp", None)}, rates)
+    check("a book all in pence is added up in pounds",
+          sums(portfolio, analytics), [[335.0, 577.0, 242.0, 72.24, "GBP", False, []]] * 2)
+    check("...without looking up a rate", looked_up, [])
+
+    unnamed = {"XYZ": (10, 5.0, 6.0, None, None)}
+    portfolio, analytics, looked_up = ask({**aapl, **unnamed}, rates)
+    check("a holding in an unknown currency beside a dollar one is left out",
+          sums(portfolio, analytics), [[20000.0, 25000.0, 5000.0, 25.0, "USD", False, ["XYZ"]]] * 2)
+    portfolio, analytics, looked_up = ask(unnamed, rates)
+    check("a book all in one unknown currency is added up, and names none",
+          sums(portfolio, analytics), [[50.0, 60.0, 10.0, 20.0, None, False, []]] * 2)
+
+    portfolio, analytics, _ = ask({**tesco, **reliance}, {})
+    check("with nothing counted there are no figures, not zeros",
+          sums(portfolio, analytics),
+          [[None, None, None, None, "USD", False, ["TSCO.L", "RELIANCE.NS"]]] * 2)
+    check("...and both holdings are still listed",
+          [[r["ticker"] for r in body["positions"]] for body in (portfolio, analytics)],
+          [["TSCO.L", "RELIANCE.NS"]] * 2)
+    check("...and XIRR does not blame the buy dates, which are there",
+          (analytics["xirr"], "buy date" in (analytics["xirr_note"] or "")), (None, False))
+
+    both = threading.Barrier(2)
+
+    def slow_rate(src, _dst):
+        both.wait(timeout=5)       # raises unless a second lookup is under way
+        return {"rate": rates[src]}
+
+    portfolio, _, _ = ask(mixed, rates, slow_rate)
+    check("two rates are looked up at the same time", (portfolio.get("totals") or {}).get("currency"), "USD")
+
+    check("each small unit has its own size",
+          [fx.main_unit(1500.0, c) for c in ("GBp", "ZAc", "ILA", "KWF", "USD")],
+          [(15.0, "GBP", 100), (15.0, "ZAR", 100), (15.0, "ILS", 100), (1.5, "KWD", 1000),
+           (1500.0, "USD", 1)])
 
 
 def _check_browser_headers(api, client):

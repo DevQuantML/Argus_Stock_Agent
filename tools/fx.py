@@ -1,5 +1,6 @@
 """
-tools/fx.py — currency conversion for cross-listed equities.
+tools/fx.py — currency conversion for cross-listed equities and for a portfolio
+held in more than one currency.
 
 Why this module exists
 ----------------------
@@ -27,6 +28,8 @@ import math
 import re
 import threading
 import time
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 import yfinance as yf
 
@@ -164,3 +167,21 @@ def rate(from_ccy: str | None, to_ccy: str | None) -> dict | None:
     with _cache_lock:
         _cache[key] = (now, result)
     return result
+
+
+def one_currency(codes: Iterable[str | None]) -> tuple[str | None, dict[str | None, float]]:
+    """The currency to add up holdings quoted in `codes` in, and for each code
+    the factor that takes an amount quoted in it there.
+
+    That is the main currency they share, else US dollars. A code whose rate did
+    not load has no factor, and neither has an unknown one beside a known one.
+    """
+    units = {code: main_unit(None, code)[1:] for code in codes}
+    mains = {main for main, _ in units.values()}
+    total = "USD" if len(mains) > 1 else next(iter(mains), None)
+
+    foreign = [main for main in mains if main and main != total]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = dict(zip(foreign, pool.map(lambda main: rate(main, total), foreign)))
+    rates = {total: 1.0, **{main: got["rate"] for main, got in found.items() if got}}
+    return total, {code: rates[main] / n for code, (main, n) in units.items() if main in rates}
