@@ -515,6 +515,29 @@ def main():
               secret_thesis in owner_prompts, True)
         check("...including the ACTIVE POSITION block",
               "ACTIVE POSITION" in owner_prompts, True)
+
+        # A third path, in the one prompt that reads the store on its own:
+        # _policy_prompt() listed every held ticker as "our portfolio". The
+        # checks above ran the one-shot function, which never builds that
+        # prompt, so they could not see it. Every staged module is driven here
+        # rather than just the guilty one, so the next prompt to reach for
+        # the store is caught whichever module it belongs to.
+        #
+        # ZTS is held and is NOT the ticker being researched: finding it in a
+        # prompt can only mean the book was listed.
+        store.upsert_position("ZTS", {"shares": 1.0, "avg_cost": 1.0})
+        for module in ("report", "context", "policy", "patterns"):
+            captured_prompts.clear()
+            pr_mod.run_research_module("AAPL", module,
+                                       override=("groq", "gsk_" + "z" * 40))
+            check(f"BYOK '{module}' prompt was actually built", len(captured_prompts), 1)
+            check(f"BYOK '{module}' prompt never lists the operator's other holdings",
+                  "ZTS" in "\n".join(captured_prompts), False)
+        captured_prompts.clear()
+        pr_mod.run_research_module("AAPL", "policy")
+        check("positive control: the owner's own policy run still lists the book",
+              "ZTS" in "\n".join(captured_prompts), True)
+        store.delete_position("ZTS")
     finally:
         pr_mod._call = real_call
         pr_mod._local_cache.clear()
