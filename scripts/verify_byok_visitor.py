@@ -57,6 +57,8 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -518,29 +520,30 @@ def main():
 
     mc_pplx_calls, mc_gemini_calls, mc_comparison_calls = [], [], []
 
-    def mc_research_stub(ticker, question=None, override=None, status=None):
-        # Mirrors run_perplexity_research's REAL failure contract, not a
-        # convenient fake one: a provider failure (bad key, rate limit) is
-        # signalled ONLY through `status`, never a top-level "error" key in
-        # the returned dict — the dict looks exactly as "successful"-shaped
-        # as a real report, with a friendly failure string in `report`. This
-        # is deliberate: an earlier version of this stub returned
-        # {"error": ...} directly on failure, which let run_model_court's
-        # OWN status-folding logic (the actual fix for a real bug found via
-        # live verification — a bad key used to slip through as pplx_ok=True,
-        # wasting a third paid comparison call on two failure strings) go
-        # completely unexercised. If that fold ever regresses, this stub
-        # exercises the exact shape that would silently break.
+    # Real numbers for the master analysis, without asking Yahoo.
+    def yahoo(price):
+        return mock.patch.multiple(
+            pr, get_price_and_fundamentals=lambda t: {"ticker": t, "name": t, "price": price},
+            get_quant_metrics=lambda t: {"ticker": t},
+            get_brent_signal=lambda: {"brent_price": 70.0, "signal": "HOLD", "gate_open": True})
+
+    market = yahoo(100.0)
+    market.start()
+
+    def mc_research_stub(ticker, question=None, override=None):
+        # Mirrors run_perplexity_research's REAL failure contract: a failed
+        # report carries `error`, `reason` and `cost_incurred` beside the
+        # friendly text in `report`. Section 8 runs the real function, so the
+        # two cannot drift apart unnoticed.
         provider, key = override
         record = (ticker, question, override)
         (mc_pplx_calls if provider == "perplexity" else mc_gemini_calls).append(record)
         if "FAILME" in key:
-            if status is not None:
-                status.update(failed=True, reason="auth")
             return {
                 "ticker": ticker, "mode": "full",
+                "error": "the key was rejected", "reason": "auth", "cost_incurred": False,
                 "report": f"Research generation failed — check your {provider.upper()} key and try again.",
-                "bull_case": "Bull case generation failed.", "bear_case": "Bear case generation failed.",
+                "bull_case": "", "bear_case": "",
             }
         return {
             "ticker": ticker, "mode": "full",
@@ -553,6 +556,7 @@ def main():
         mc_comparison_calls.append((prompt, model, system))
         return "STUBBED COMPARISON — A caught X, B caught Y"
 
+    real_research, real_call = pr.run_perplexity_research, pr._call
     pr.run_perplexity_research = mc_research_stub
     pr._call = mc_call_stub
 
@@ -619,9 +623,7 @@ def main():
     check("one bad + one good provider still returns 200 (degraded, not an error status)",
           r_degraded.status_code, 200)
     degraded_body = r_degraded.json()
-    check("the failed side's error is visible in the response — folded in from "
-          "`status` by run_model_court, since the stub's own dict carries no "
-          "'error' key (matching run_perplexity_research's real contract)",
+    check("the failed side's error is visible in the response",
           "error" in degraded_body.get("perplexity", {}), True)
     check("...translated to a short human phrase, not the bare 'auth' status code",
           degraded_body.get("perplexity", {}).get("error"), "the key was rejected")
@@ -679,6 +681,86 @@ def main():
           "write_env_key" in mc_src, False)
     check("api_model_court's own source never assigns os.environ",
           "os.environ[" in mc_src, False)
+
+    # ── 8. Model Court end to end, with only the AI clients replaced ────────
+    # Section 7 replaces run_perplexity_research. Here it is the real one, so
+    # what a failure costs, and what is kept of it, is the real answer.
+    section("Model Court — failed runs are not saved, and a run that cost nothing is given back")
+    pr.run_perplexity_research, pr._call = real_research, real_call
+    from tools.hr_key import derive_hr_key
+    asked = []
+
+    def ai(**faults):
+        """Every AI client, with the named provider raising the given message."""
+        def provider_for(override=None):
+            name = override[0]
+
+            def create(model, messages, **_kwargs):
+                asked.append(name)
+                if name in faults:
+                    raise RuntimeError(faults[name])
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=f"{name} text"))])
+            client = SimpleNamespace(api_key="k" * 30, chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create)))
+            return client, "main", "debate", name, None
+        asked.clear()
+        api._rate_limit_store.clear()
+        pr._local_cache.clear()
+        return mock.patch.object(pr, "_get_provider", provider_for)
+
+    both_keys = {"X-Perplexity-Key": good_pplx, "X-Gemini-Key": good_gemini}
+    refused, late = "Error code: 401 - unauthorized", "Request timed out."
+    history = lambda t: len(mc_owner.get(f"/api/research/{t}/history").json()["runs"])
+
+    for label, faults, calls, saved in (
+            ("both sides refused", {"perplexity": refused, "gemini": refused}, 2, 0),
+            ("both sides too slow", {"perplexity": late, "gemini": late}, 2, 0),
+            ("one side refused", {"gemini": refused}, 4, 1),
+            ("CONTROL: both sides good", {}, 7, 1)):
+        ticker = f"CT{len(PASS)}"
+        with ai(**faults):
+            body = mc_owner.post(f"/api/model-court/{ticker}", headers=both_keys).json()
+        check(f"{label}: {calls} provider calls in all", len(asked), calls)
+        check(f"{label}: {'saved' if saved else 'nothing saved'}", history(ticker), saved)
+        check(f"{label}: each side names its own failure",
+              [body[s].get("error") for s in ("perplexity", "gemini")],
+              [{refused: "the key was rejected", late: "request timed out"}.get(faults.get(s))
+               for s in ("perplexity", "gemini")])
+
+    hr_raw = derive_hr_key("harness-only-secret")
+    mc_hr = TestClient(api.app)
+    mc_hr.post("/api/session", json={"key": hr_raw})
+    hr_id = store.hr_key_row(hr_raw)["id"]
+    for label, mode, faults, used in (
+            ("both sides refused", "both", {"perplexity": refused, "gemini": refused}, 0),
+            ("the only side refused", "perplexity", {"perplexity": refused}, 0),
+            ("one refused, one too slow", "both", {"perplexity": refused, "gemini": late}, 1),
+            ("one refused, one good", "both", {"perplexity": refused}, 1),
+            ("CONTROL: both sides good", "both", {}, 1)):
+        store.reset_hr_budget(hr_id)
+        with ai(**faults):
+            r = mc_hr.post(f"/api/model-court/AAPL?provider_mode={mode}", headers=both_keys)
+        check(f"preview key, {label}: {used} run used",
+              (r.status_code, store.hr_usage(hr_id)["runs_used"]), (200, used))
+
+    market.stop()
+    store.reset_hr_budget(hr_id)
+    with yahoo(None), ai():
+        r = mc_hr.post("/api/model-court/AAPL", headers=both_keys)
+    check("preview key, no price: no call, and the run is given back",
+          (len(asked), store.hr_usage(hr_id)["runs_used"]), (0, 0))
+    check("...and each side says nothing was charged",
+          ["nothing was charged" in r.json()[s].get("error", "") for s in ("perplexity", "gemini")], [True, True])
+
+    # Yahoo fails between the two reports and the analysis of them.
+    prices = iter((100.0, 100.0))
+    with yahoo(None), ai(), mock.patch.object(pr, "_LOCAL_TTL", 0.0), mock.patch.object(
+            pr, "get_price_and_fundamentals", lambda t: {"ticker": t, "price": next(prices, None)}):
+        r = mc_owner.post("/api/model-court/AAPL", headers=both_keys)
+    check("no price left for the master analysis: it is skipped, the reports are kept",
+          (len(asked), r.json()["analysis"], "market data" in str(r.json()["analysis_note"]),
+           r.json()["gemini"]["report"]), (6, None, True, "gemini text"))
 
 
 try:

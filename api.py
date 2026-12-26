@@ -1326,6 +1326,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
         result = run_perplexity_research(ticker, question)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            return result   # nothing worth keeping
         # Best-effort: a history-save failure must never turn a successful
         # research call into a 500 for the caller.
         try:
@@ -1494,12 +1496,14 @@ def _module_response(ticker: str, module: str, question: str = None,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, module) if ctx else None
-    if gate is not None:
-        return gate
-
     try:
-        result = run_research_module(ticker.upper(), module, question)
+        # The book first: if it cannot be read, no stage has been claimed yet.
+        holdings = _holdings(_book(ctx)) if ctx else None
+        gate = _budget_gate(ctx, sym, module) if ctx else None
+        if gate is not None:
+            return gate
+
+        result = run_research_module(ticker.upper(), module, question, book=holdings)
         # Refund BEFORE the shape check. The no-provider failure returns its
         # ticker alongside the error, so gating the refund on "ticker" not in
         # result skipped the one case the refund was written for and charged a
@@ -1515,13 +1519,16 @@ def _module_response(ticker: str, module: str, question: str = None,
                 content={"error": result["error"], "code": "provider_unavailable"},
             )
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_research_%s: error (type=%s): %s", module, type(exc).__name__, exc)
         _refund_if_free(ctx, sym, module, None)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
-def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None) -> None:
+def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None,
+                    mode: str = "staged") -> None:
     """Return a non-owner caller's stage only when the failure provably cost
     nothing.
 
@@ -1531,9 +1538,9 @@ def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict 
     stage: the call may already have been billed upstream, and refunding on a
     mid-flight timeout would hand out unlimited retries of a paid operation.
 
-    `ticker` is only needed for the HR path — an HR run-unit is keyed on
-    (ticker, mode, unit), unlike a guest stage, which is keyed on module alone
-    within its one already-bound ticker.
+    `ticker` and `mode` are only needed for the HR path — an HR run-unit is
+    keyed on (ticker, mode, unit), unlike a guest stage, which is keyed on
+    module alone within its one already-bound ticker.
     """
     if ctx is None or ctx.is_owner:
         return
@@ -1548,7 +1555,7 @@ def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict 
         logger.info("refunding %s stage %s (reason=%s, nothing was billed)",
                     ctx.role, module, (result or {}).get("reason"))
         if ctx.is_hr:
-            store.refund_run_unit(ctx.guest_key_id, ticker, "staged", module)
+            store.refund_run_unit(ctx.guest_key_id, ticker, mode, module)
         elif ctx.is_guest:
             store.refund_guest_unit(ctx.guest_key_id, module)
 
@@ -2007,6 +2014,12 @@ def api_model_court(
                                   provider_mode=provider_mode)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            # No side worked, so there is nothing to keep. Only the preview key
+            # was charged a run for this, so only it can get one back.
+            if ctx.is_hr:
+                _refund_if_free(ctx, sym, "court", result, mode="court")
+            return result
         # Best-effort: a history-save failure must never turn a completed (and
         # possibly billed) comparison into an error response.
         try:
@@ -2988,7 +3001,7 @@ def api_outlook_run(ctx: AuthCtx = Depends(require_owner)):
             brent = {"error": "brent feed unavailable"}
 
         result = run_portfolio_outlook(book, brent)
-        if "error" in result and "outlook" not in result:
+        if "error" in result:
             return result
         store.save_outlook(result)
         return {"outlook": _book(ctx).outlook()}

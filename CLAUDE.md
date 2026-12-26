@@ -98,7 +98,7 @@ beta. Promoting it to full parity is a later, separate decision.
 
 **Groq has no live web search; Perplexity and Gemini both do.** Any prompt
 that depends on real-world freshness must declare that degradation in its own
-output when `provider in _NO_LIVE_SEARCH` — see `_policy_prompt()`. That tuple
+output when `provider in _NO_LIVE_SEARCH` — see `_offline_notice()`. That tuple
 (`("groq",)`) is the single gate; it replaced a `provider == "groq"` check
 repeated per prompt. **If Gemini is ever moved back to the compat endpoint it
 must be added to that tuple**, or the prompts will claim a freshness the run
@@ -434,41 +434,31 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   enough for the one-shot BYOK route, would not be seen by `run_model_court`,
   since it calls those names as its own module's globals, not through
   whatever `api.py` imported.
-- **`run_perplexity_research()`'s return dict does NOT carry a top-level
-  `error` key for the single most common real-world failure — a bad or
-  expired provider key.** It only gains one for a *structural* failure
-  (bad ticker, no provider configured). A runtime failure inside `_call()`
-  (auth/ratelimit/timeout) instead produces a normal-shaped, "successful"
-  dict where `report` holds a friendly string
-  ("Research generation failed — check your ... key and try again.") — fine
-  for this function's original two callers (the legacy one-shot route, the
-  BYOK one-shot route), which just display `report` as-is and never needed
-  to tell the two failure kinds apart programmatically. **This shipped as a
+- **`run_perplexity_research()` carries a top-level `error` key for every
+  failure, a bad or expired provider key included — and it did not always.**
+  A runtime failure inside `_call()` (auth/ratelimit/timeout) used to produce
+  a normal-shaped, "successful" dict where only `report` told the story, in a
+  friendly string ("Research generation failed — check your ... key and try
+  again."). That string is still there, beside `error`. **This shipped as a
   real, live bug in Model Court**, found only by live-testing with a
   deliberately bad key rather than trusting unit-test stubs (the original
   stubs modelled failure as `{"error": ...}`, a shape the real function
-  never actually produces for this case — passing tests that gave false
+  did not produce for this case then — passing tests that gave false
   confidence). The bug's effect: `run_model_court`'s `pplx_ok`/`gemini_ok`
   read `True` on a bad key, so the "one side failed, skip comparison"
   degradation never fired, AND a third paid comparison call fired anyway,
   comparing two "generation failed" strings to each other — real money spent
-  on a call that could never produce anything useful. **The fix**:
-  `run_perplexity_research()` gained an optional `status: dict | None`
-  parameter, mirroring `_call()`'s own `status` pattern exactly — populated
-  with `{"failed": True, "reason": ...}` on any of the three failure paths,
-  `reason` passed through from `_call()`'s own vocabulary
-  (`auth`/`ratelimit`/`timeout`/`no_provider`/`empty`/`error`) rather than
-  re-described. Every existing caller passes nothing and is 100% unaffected
-  — the return shape for `report`/the top-level dict is byte-for-byte
-  unchanged for them. `run_model_court` is the first and only caller that
-  passes `status`, folding a failure into the result dict's `error` key
-  itself (translated through `_PROVIDER_REASON_TEXT` into a short human
-  phrase — "the key was rejected", not the bare word "auth" — since unlike
+  on a call that could never produce anything useful. **The rule now**: when
+  the report call fails, `run_perplexity_research()` stops there, makes no
+  bull or bear call, and returns `error`, `reason` (`_call()`'s own
+  vocabulary) and `cost_incurred`. `error` is translated through
+  `_PROVIDER_REASON_TEXT` into a short human phrase — "the key was rejected",
+  not the bare word "auth" — since unlike
   `run_research_module`/`run_synthesis`, which deliberately generalise every
   reason because a guest must never be told to fix the *owner's* `.env`,
   Model Court's failure is about the *caller's own* key, so naming it is the
-  actionable, correct thing to do here specifically) so downstream code
-  never needs to know a second `status` argument exists.
+  actionable, correct thing to do here specifically. A result with a top-level
+  `error` is never saved to history.
   **A second, related bug this fix immediately surfaced**: `api.js`'s
   `runModelCourt()` wrapped its response in `throwIfErrorField()` — a helper
   built for routes where a 200-with-`error` means the whole call was
@@ -613,9 +603,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   clear `store.bootstrap()` error, which is the right failure mode. Root's
   involvement ends at that one line; the process that actually handles
   network traffic still never runs as root.
-- **An unknown ticker returns HTTP 200 with all-null fields.** yfinance does
-  not error on a bogus symbol, so a null `price` is the only reliable
-  "no such ticker" signal.
+- **An unknown ticker returns HTTP 200 with all-null fields on the free
+  routes.** yfinance does not error on a bogus symbol, so a null `price` is the
+  only reliable "no such ticker" signal.
 - **`/health` always returns 200**, never 500 — cloud platforms treat a 500
   health check as a dead instance. Status lives in the body.
 - Quant metrics are conditionally present. Every one of them — computed or
@@ -843,9 +833,10 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   Model Court silently 400s for the HR caller on a fresh instance.
 - **Refund only what provably cost nothing.** `_refund_if_free()` keys off a
   structured `cost_incurred: False` set by the layer that made — or did not make
-  — the network call, never off the wording of an error string. Three cases
-  qualify: no provider configured, a 401, and a 429; all are rejected before any
-  work is billed.
+  — the network call, never off the wording of an error string. These
+  qualify: no price for the ticker and no provider configured (nobody is asked),
+  and a refusal by the provider (401, 429, out of credit, unknown model,
+  malformed request); all end before any work is billed.
   Any other failure keeps the stage: a mid-flight timeout may already have been
   billed, and refunding it would be unlimited retries of a paid operation. A
   refund never unbinds `dive_ticker`, so "one dive, one ticker" stays a rule with
