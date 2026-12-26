@@ -9,6 +9,14 @@
    cannot read — see POST /api/session. `auth.authenticated` is a cached
    boolean, never a credential. */
 
+/* Where app.js keeps an anonymous visitor's own research, in this browser. It is
+   named here so signing out and deleting an account can remove it. */
+export const HIST_KEY = 'argus.selfKeyHistory';
+
+export function forgetLocalHistory() {
+  try { localStorage.removeItem(HIST_KEY); } catch { /* private mode: nothing was kept */ }
+}
+
 export const auth = {
   authenticated: false,
   stale: false,        // true when the last refresh could not reach the server
@@ -105,7 +113,8 @@ export const auth = {
       auth._apply({ authenticated: true, tier: d.tier, guest: d.guest, hr: d.hr });
       return { ok: true, tier: d.tier, guest: d.guest, hr: d.hr };
     } catch (err) {
-      auth._apply(null);
+      // A wrong key or a lockout ends nothing: ask who this browser still is.
+      await auth.refresh();
       return {
         ok:      false,
         status:  (err && err.status) || 0,
@@ -129,6 +138,7 @@ export const auth = {
       confirmed = Boolean(err && err.status === 401);   // already gone counts
     }
     auth._apply(null);
+    if (confirmed) forgetLocalHistory();
     return confirmed;
   },
 };
@@ -221,8 +231,10 @@ function describe(status, body) {
 const DB_WAKE_RETRY_MS  = 10000;
 const DB_WAKE_GIVE_UP_MS = 12 * 60 * 1000;
 
-function isPaidRoute(path) {
+function isPaidRoute(path, method) {
   const bare = path.split('?')[0];
+  // Reading the saved outlook is free; making one is the paid call.
+  if (bare === '/api/portfolio/outlook') return method === 'POST';
   if (bare.startsWith('/api/byok/') || bare.startsWith('/api/model-court/')) return true;
   return bare.startsWith('/api/research/') && !bare.endsWith('/history');
 }
@@ -266,7 +278,7 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
       throw new ApiError('Cannot reach the server. Is uvicorn still running?', { kind: 'network' });
     }
     const waking = res.status === 503 && res.headers.get('X-Argus-DB') === 'waking';
-    if (!waking || isPaidRoute(path) || Date.now() - startedAt > DB_WAKE_GIVE_UP_MS) break;
+    if (!waking || isPaidRoute(path, method) || Date.now() - startedAt > DB_WAKE_GIVE_UP_MS) break;
     wakeAttempt += 1;
     window.dispatchEvent(new CustomEvent('argus:db-waking', { detail: { attempt: wakeAttempt } }));
     try {
@@ -279,7 +291,15 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON or empty */ }
 
-  if (!res.ok) throw describe(res.status, data);
+  if (!res.ok) {
+    const failed = describe(res.status, data);
+    /* app.js ends the session, whichever call found out. A refused unlock is
+       not one: nobody was signed in with that key. */
+    if (failed.kind === 'expired' && !(method === 'POST' && path === '/api/session')) {
+      window.dispatchEvent(new CustomEvent('argus:expired'));
+    }
+    throw failed;
+  }
   if (!data)   throw new ApiError('Server returned an empty response.', { status: res.status });
 
   return data;
@@ -423,7 +443,11 @@ export const addWatch     = (t, n)  => request('/api/watchlist', { method: 'POST
 export const delWatch     = (t)     => request(`/api/watchlist/${encodeURIComponent(t)}`, { method: 'DELETE' });
 
 /* Erases the signed-in customer's account and everything in it. */
-export const deleteAccount = ()     => request('/api/account', { method: 'DELETE' });
+export async function deleteAccount() {
+  const done = await request('/api/account', { method: 'DELETE' });
+  forgetLocalHistory();
+  return done;
+}
 
 export const getAnalytics = ()      => request('/api/portfolio/analytics');
 export const getOutlook   = ()      => request('/api/portfolio/outlook');

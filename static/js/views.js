@@ -302,11 +302,16 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
     </div>
 
     <p class="hint" style="margin-top:14px;line-height:1.8">
-      Used only for research you run this session — held in this tab's memory,
-      never written to disk or browser storage, and gone the moment you
-      refresh or close the tab. This does not unlock the owner's book or any
+      Your key is held in this browser tab, goes to this server with each
+      request to be passed to the provider, and is not saved. It is gone when
+      you refresh or close the tab. This does not unlock the owner's book or any
       admin action, only AI research funded by your own key. Not every ARGUS
       instance has this turned on — you'll be told plainly if this one hasn't.</p>
+    <p class="hint" style="margin-top:10px;line-height:1.8">
+      Each verdict made with your key is kept in this browser until you clear
+      it, so <code>history SYM</code> can show it again.</p>
+    <button id="byok-forget" class="btn-g" type="button"
+            style="width:100%;padding:9px;margin-bottom:8px">CLEAR SAVED RESEARCH</button>
     <button id="ld-back" class="btn-g ld-back" type="button">◂ OTHER OPTIONS</button>`;
 
   const paneUnlock = () => `
@@ -390,6 +395,9 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
       b.onclick = () => { provider = b.dataset.v; paint(); };
     });
     paint();
+
+    const forget = $('byok-forget');
+    forget.onclick = () => { api.forgetLocalHistory(); forget.textContent = 'SAVED RESEARCH CLEARED'; };
 
     const tourBtn = $('byok-tour-btn');
     if (tourBtn) tourBtn.onclick = () => startByokTour(seg);
@@ -1054,14 +1062,11 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
   out.type = 'button';
   out.style.marginTop = '10px';
   out.onclick = async () => {
-    const mine = api.auth.isUser();
-    const done = await api.auth.signOut();
-    // Start over, so nothing of theirs stays on a screen someone else may use.
-    if (mine && done) { location.replace('/'); return; }
+    // Start over, so nothing stays on a screen someone else may use.
+    if (await api.auth.signOut()) { location.replace('/'); return; }
     ui.renderKeyState('visitor', null);
-    ui.toast(done ? 'Signed out. Paid research is locked until you unlock again.'
-                  : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
-             done ? 'info' : 'warn', done ? 4000 : 9000);
+    ui.toast('Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
+             'warn', 9000);
     onChanged && onChanged();
   };
   host.appendChild(out);

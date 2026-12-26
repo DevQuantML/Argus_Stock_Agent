@@ -1207,15 +1207,31 @@ function modal(innerHTML, { wide = true } = {}) {
   document.body.appendChild(ov);
 
   const close = () => { document.removeEventListener('keydown', onKey, true); ov.remove(); };
+  /* Escape and a click outside answer CANCEL where there is one. Closing alone
+     would leave the caller waiting for an answer, and the page busy. */
+  const dismiss = () => {
+    const no = box.querySelector('[data-cancel]');
+    if (no) no.click(); else close();
+  };
   const onKey = (e) => {
     if (e.key !== 'Escape') return;
     e.stopPropagation();                 // must not also close the inspector
-    close();
+    dismiss();
   };
   document.addEventListener('keydown', onKey, true);
-  ov.addEventListener('click', (e) => { if (e.target === ov) close(); });
+  ov.addEventListener('click', (e) => { if (e.target === ov) dismiss(); });
   box.querySelector('[data-close]')?.addEventListener('click', close);
   return { ov, box, close };
+}
+
+/* A paid dialog starts the keyboard on CANCEL, so typing on cannot spend. */
+function focusCancel(box) {
+  const no = box.querySelector('[data-cancel]');
+  // :focus-visible ignores a focus set by script after a mouse click, so draw the ring here.
+  no.style.outline = '1px solid var(--accent)';
+  no.style.outlineOffset = '2px';
+  no.addEventListener('blur', () => { no.style.outline = no.style.outlineOffset = ''; }, { once: true });
+  no.focus();
 }
 
 const MODULES = [
@@ -1236,10 +1252,14 @@ function loadSelection() {
   return Object.fromEntries(MODULES.map(m => [m.key, true]));
 }
 
-export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr = null } = {}) {
+export function showCostModal(sym, provider,
+                              { tier = 'owner', guest = null, hr = null, ownKey = false } = {}) {
   return new Promise((resolve) => {
     const isGuest = tier === 'guest';
     const isHr = tier === 'hr';
+    const payer = ownKey ? 'your own key'
+                : isHr || isGuest ? "the owner's key"
+                : 'your provider key, saved on this server';
 
     /* A guest's dive is indivisible.
        The owner picks modules à la carte because they pay per call and can run
@@ -1325,10 +1345,10 @@ export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr 
         ${guestStrip}
         ${hrStrip}
         <p class="hint" style="margin:0 0 12px">${isGuest
-          ? 'Your included dive runs every stage. Quant, chart and P&amp;L are already loaded and always free.'
+          ? `Your included dive runs every stage, on ${payer}. Quant, chart and P&amp;L are already loaded and always free.`
           : provider === 'groq'
-          ? 'Every module here is free on Groq. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free either way.'
-          : 'Each module is a separate call on your own key. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free.'}</p>
+          ? `Every module here is free on Groq and runs on ${payer}. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free either way.`
+          : `Each module is a separate call on ${payer}${isHr ? ', at no charge to you' : ''}. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free.`}</p>
         ${rows}
         ${totalRow}
         <p class="hint" style="margin-top:12px">${escapeHtml(note)}</p>
@@ -1378,7 +1398,7 @@ export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr 
       }
       finish(sel);
     };
-    runBtn.focus();
+    focusCancel(box);
   });
 }
 
@@ -1593,7 +1613,8 @@ export function showConfigModal(authenticated, isOwner, checks, onAction, onPref
           <button class="btn" id="ok-use" type="button">USE KEY</button>
         </div>
         <p class="hint" id="ok-msg" role="status"></p>
-        <p class="hint">Pays for research you run here. Kept in this tab only and never saved,
+        <p class="hint">Pays for research you run here. Your key is held in this browser tab, goes
+          to this server with each request to be passed to the provider, and is not saved,
           so you paste it again after a refresh. Groq is free but cannot search the web;
           Gemini and Perplexity can, and need a funded account.</p>
       </div>` : '';
@@ -1776,7 +1797,7 @@ export function confirmSpend(title, detail, cost) {
     box.querySelector('[data-cancel]').onclick = () => done(false);
     box.querySelector('[data-close]').onclick  = () => done(false);
     box.querySelector('[data-run]').onclick    = () => done(true);
-    box.querySelector('[data-run]').focus();
+    focusCancel(box);
   });
 }
 
@@ -1817,16 +1838,25 @@ const MC_COST_NOTE = {
    only Perplexity on file sees a live Gemini field appear the moment they
    pick BOTH or GEMINI ONLY, and it disappears again back on PERPLEXITY
    ONLY. */
-export function showModelCourtKeys(sym, isOwner, configured) {
+export function showModelCourtKeys(sym, tier, configured) {
   const cfg = configured || {};
+  // api_model_court falls back to the server's keys for these two only.
+  const fallback = tier === 'owner' || tier === 'hr';
+  const whoPays = tier === 'owner'
+    ? 'A provider saved in ◈ CONFIG runs on that key; otherwise the key you paste here pays.'
+    : tier === 'hr'
+    ? "A provider the owner has set up runs on the owner's key, at no charge to you; otherwise "
+      + 'the key you paste here pays. Either way this counts as one of your research runs.'
+    : 'Your own keys pay for this run.';
   return new Promise((resolve) => {
     let mode = 'both';
     const { box, close } = modal(`
       <div class="mdl-hd"><span>ARGUS://MODEL COURT · ${escapeHtml(sym)}</span><button data-close type="button">✕</button></div>
       <div class="mdl-b">
-        <p class="hint" style="margin:0 0 12px;line-height:1.8">Runs Perplexity and Gemini on
-          your own key(s), then writes one master analysis anchored on the locally computed
-          metrics. A pasted key is never stored — only for this one run. Both providers
+        <p class="hint" style="margin:0 0 12px;line-height:1.8">Runs Perplexity and Gemini,
+          then writes one master analysis anchored on the locally computed metrics.
+          ${escapeHtml(whoPays)} A pasted key goes to this server for this one run, to be
+          passed to the provider, and is not saved. Both providers
           spend real, funded credits — pick one side if you only need that provider's
           brief, though a single side produces no master analysis.</p>
         <div class="fld">
@@ -1865,7 +1895,7 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       const need = provider === 'perplexity' ? mode !== 'gemini' : mode !== 'perplexity';
       if (!need) { fld.hidden = true; return; }
       fld.hidden = false;
-      const isConfigured = isOwner && cfg[provider];
+      const isConfigured = fallback && cfg[provider];
       fld.querySelector('.fld-l').textContent = label;
       input.hidden = !!isConfigured;
       let status = fld.querySelector('.mc-cfg-status');
@@ -1876,7 +1906,8 @@ export function showModelCourtKeys(sym, isOwner, configured) {
           status.style.cssText = 'color:var(--green)';
           fld.appendChild(status);
         }
-        status.textContent = `✓ using your configured ${label.replace(' key', '')} key`;
+        status.textContent = `✓ using ${tier === 'hr' ? "the owner's" : 'your configured'} `
+          + `${label.replace(' key', '')} key`;
       } else if (status) {
         status.remove();
       }
@@ -1902,8 +1933,8 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       // A field the owner already has configured is satisfied by that
       // fallback (server-side, api.py) regardless of what's typed here —
       // it isn't "required" in the sense of needing input from this modal.
-      const needPplx = mode !== 'gemini' && !(isOwner && cfg.perplexity);
-      const needGemini = mode !== 'perplexity' && !(isOwner && cfg.gemini);
+      const needPplx = mode !== 'gemini' && !(fallback && cfg.perplexity);
+      const needGemini = mode !== 'perplexity' && !(fallback && cfg.gemini);
       if ((needPplx && !perplexityKey) || (needGemini && !geminiKey)) {
         const missing = [needPplx && !perplexityKey && 'Perplexity',
                           needGemini && !geminiKey && 'Gemini'].filter(Boolean);
@@ -1912,9 +1943,7 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       }
       done({ perplexityKey, geminiKey, providerMode: mode });
     };
-    const firstInput = [box.querySelector('#mc-pplx'), box.querySelector('#mc-gemini')]
-      .find(el => el && !el.hidden && !el.closest('.fld').hidden);
-    firstInput?.focus();
+    focusCancel(box);
   });
 }
 

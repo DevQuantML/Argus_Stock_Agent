@@ -1155,8 +1155,8 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   Its colours and wording follow Google's branding rules, so it does not take the
   accent colour.
 - **A customer's AI key lives in `state.selfKey`**, in memory only, the same rule
-  as an anonymous visitor's. Signing out or deleting the account reloads the
-  page, so nothing of theirs stays on screen.
+  as an anonymous visitor's. For every tier, a confirmed sign-out, an ended
+  session or deleting the account reloads the page, so nothing stays on screen.
 - **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
   or sending anything new about them means changing it in the same commit.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket
@@ -1200,8 +1200,8 @@ below is inert otherwise, and `store.py` (SQLite) is untouched.
 - **A request that needs the sleeping database** raises `DatabaseUnavailable`
   *after* `_lock` is released (the wake is an HTTP call), and `api.py` answers
   `503` + `Retry-After` + `X-Argus-DB: waking`. `static/js/api.js` retries on
-  that header — **except paid research routes**, which are never replayed
-  (a replay is a second charge).
+  that header — **except paid calls** (research, Model Court, the outlook
+  POST), which are never replayed (a replay is a second charge).
 - **Every broad `except Exception` around a store call in `api.py` must
   re-raise `DatabaseUnavailable` first**, or the browser sees a generic 500
   instead of a retryable 503. The three "save research history" handlers are
