@@ -5,15 +5,15 @@
    Version query on each import so a redeploy can never pair a fresh app.js
    with a stale cached sub-module. Bump together with the ?v= in index.html. */
 
-import * as api from './api.js?v=47';
-import { drawChart, makeResponsive } from './chart.js?v=47';
-import { renderMarkdown, escapeHtml } from './md.js?v=47';
-import * as prefs from './theme.js?v=47';
-import * as ui from './ui.js?v=47';
-import * as views from './views.js?v=47';
-import * as tour from './tour.js?v=47';
+import * as api from './api.js?v=48';
+import { drawChart, makeResponsive } from './chart.js?v=48';
+import { renderMarkdown, escapeHtml } from './md.js?v=48';
+import * as prefs from './theme.js?v=48';
+import * as ui from './ui.js?v=48';
+import * as views from './views.js?v=48';
+import * as tour from './tour.js?v=48';
 import { DISCLAIMER, FRESHNESS_NOTE, guestAllowanceLine, hrAllowanceLine,
-         hrRunToast } from './copy.js?v=47';
+         hrRunToast } from './copy.js?v=48';
 
 const $  = ui.$;
 const $$ = ui.$$;
@@ -1961,16 +1961,7 @@ function openConfig() {
                'warn', 9000);
       return;
     }
-    views.showUnlock(async () => {
-      // Same reason as the landing gate's onUnlocked: a real session must
-      // take priority over a previously-pasted BYOK key, or research()
-      // keeps routing through it forever — see that comment for the full
-      // failure mode.
-      state.selfKey = null;
-      await api.auth.refresh();
-      ui.renderKeyState(tier(), api.auth.guest, api.auth.hr);
-      ui.toast('Unlocked — AI research armed.', 'success', 3200);
-    });
+    openLanding('unlock');
   }, (key) => {
     if (key === 'accent') paintChart();
   }, async (provider, key) => {
@@ -2122,9 +2113,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Session first: the boot log reports the tier, so it must know it.
   await api.auth.refresh();
 
+  let started = false;
   const enter = async () => {
     const lines = await bootSequence();
-    ui.boot(lines, () => startTerminal());
+    if (!started) { started = true; ui.boot(lines, () => startTerminal()); return; }
+
+    // Unlocked from inside the terminal. Starting it again would attach every
+    // listener a second time, so only redraw what a session changes.
+    pricesFetched = false;
+    paintAll();
+    if (state.view !== 'research' || (!state.active && !state.busy)) showView(state.view);
+    const failed = lines.filter(l => l.c === 'red').map(l => l.t.trim());
+    if (failed.length) ui.toast(`Some data did not load: ${failed.join(' · ')}`, 'warn', 9000);
+    else if (api.auth.has()) ui.toast('Unlocked.', 'success', 3200);
   };
 
   /* Read the profile and decide: onboarding for a fresh install, terminal for

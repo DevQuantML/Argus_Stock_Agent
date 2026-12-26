@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=47';
-import { renderMarkdown, escapeHtml } from './md.js?v=47';
-import * as ui from './ui.js?v=47';
-import * as prefs from './theme.js?v=47';
-import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=47';
+import * as api from './api.js?v=48';
+import { renderMarkdown, escapeHtml } from './md.js?v=48';
+import * as ui from './ui.js?v=48';
+import * as prefs from './theme.js?v=48';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=48';
 
 const $ = ui.$;
 const el = ui.el;
@@ -538,11 +538,6 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
   }
 
   render();
-}
-
-/* Kept for the re-unlock path used by the config modal. */
-export function showUnlock(onDone) {
-  showLanding({ mode: 'unlock', onUnlocked: onDone });
 }
 
 /* Shown where a view needs the book but the viewer has no claim to it. Better

@@ -9,11 +9,11 @@
      2. Any string that originated from an LLM or from yfinance goes through
         textContent or renderMarkdown — never innerHTML with raw input. */
 
-import { renderMarkdown, escapeHtml } from './md.js?v=47';
-import { sparkline } from './chart.js?v=47';
-import * as prefs from './theme.js?v=47';
+import { renderMarkdown, escapeHtml } from './md.js?v=48';
+import { sparkline } from './chart.js?v=48';
+import * as prefs from './theme.js?v=48';
 import { HR_WELCOME_TITLE, HR_WELCOME_BODY, HR_FAREWELL_TITLE, HR_FAREWELL_BODY,
-         HR_FAREWELL_BUTTON } from './copy.js?v=47';
+         HR_FAREWELL_BUTTON } from './copy.js?v=48';
 
 export const $  = (id)  => document.getElementById(id);
 export const $$ = (sel) => Array.from(document.querySelectorAll(sel));

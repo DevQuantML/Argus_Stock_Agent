@@ -148,6 +148,11 @@ def main():
     check("...and syncTier() is gone with it",
           "syncTier" in app_code, False)
 
+    # Unlocking from CONFIG had a handler of its own, which skipped loading the
+    # book: the owner was signed in with no holdings on screen until a reload.
+    check("every unlock takes the same path",
+          (app_code.count("onUnlocked:"), "showUnlock" in app_code), (1, False))
+
     # ── 5. A missing price is known by its wording ────────────────────────
     # A staged run labels what is left "not run" rather than "provider down",
     # and the server's sentence is all the page has to go on.
