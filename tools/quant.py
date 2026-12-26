@@ -51,7 +51,8 @@ import math
 import yfinance as yf
 
 from tools import fx
-from tools.fundamentals import fcf_cagr, get_statements, provenance_of, value_of
+from tools.fundamentals import (fcf_cagr, fcf_growth_blocker, get_statements,
+                                provenance_of, value_of)
 from tools.validator import validate_ticker
 
 logger = logging.getLogger(__name__)
@@ -250,8 +251,11 @@ def _intrinsic(fcf: float, growth: float, wacc: float,
 
 
 def _compute_dcf(fcf: float, growth_rate: float, wacc: float,
-                 net_debt: float, shares: float) -> dict | None:
-    """5-year DCF → intrinsic value per share, with every assumption recorded."""
+                 net_debt: float, shares: float, units: int = 1) -> dict | None:
+    """5-year DCF → intrinsic value per share, with every assumption recorded.
+
+    `units` is quoted units per main unit: 100 for a price in pence.
+    """
     # Capped BOTH directions at _MAX_GROWTH_RATE — no longer floored at 0.0.
     # A real, negative trailing FCF growth rate is a legitimate scenario to
     # price, not a reason to pretend the business is flat: flooring it here
@@ -270,7 +274,7 @@ def _compute_dcf(fcf: float, growth_rate: float, wacc: float,
         return None
 
     return {
-        "intrinsic_value": round(value, 2),
+        "intrinsic_value": round(value * units, 2),
         "assumptions": {
             "fcf_used":         round(fcf),
             "growth_rate_used": round(g, 4),
@@ -323,7 +327,7 @@ def _implied_growth(price: float, fcf: float, wacc: float,
 
 
 def _sensitivity(fcf: float, growth: float, wacc: float, net_debt: float,
-                 shares: float, price: float | None) -> list[dict]:
+                 shares: float, price: float | None, units: int = 1) -> list[dict]:
     """3×3 grid over discount rate (±2pts) and growth (±5pts).
 
     One scenario reported alone reads as a verdict. Nine of them read as what a
@@ -337,6 +341,9 @@ def _sensitivity(fcf: float, growth: float, wacc: float, net_debt: float,
     a business whose cash flow shrinks is a scenario worth pricing. Only the
     discount-rate floor survives, because w <= terminal growth is division by a
     non-positive number, not a policy choice.
+
+    `price` is in the main currency unit; `intrinsic` comes out in quoted units.
+    A cell where debt exceeds the value reads 0: a share cannot be worth less.
     """
     grid = []
     for w in (wacc - 0.02, wacc, wacc + 0.02):
@@ -345,10 +352,11 @@ def _sensitivity(fcf: float, growth: float, wacc: float, net_debt: float,
             value = _intrinsic(fcf, g, w_c, net_debt, shares)
             if value is None:
                 continue
+            value = max(value, 0.0)
             cell = {
                 "discount_rate": round(w_c, 4),
                 "growth_rate":   round(g, 4),
-                "intrinsic":     round(value, 2),
+                "intrinsic":     round(value * units, 2),
             }
             if price and price > 0:
                 cell["upside_pct"] = round(((value - price) / price) * 100, 1)
@@ -481,6 +489,22 @@ def get_quant_metrics(ticker: str) -> dict:
         quote_type = str(info.get("quoteType") or "").upper()
         is_fund    = quote_type in _NON_OPERATING_QUOTE_TYPES
 
+        # Everything is worked in the main currency unit (pounds, not pence).
+        # `units` turns a per-share result back into what the price is quoted in.
+        quote_ccy = info.get("currency")
+        main_price, market_ccy, units = fx.main_unit(price, quote_ccy)
+
+        # A share count covering every class: sharesOutstanding is one class only.
+        implied_shares = _safe_float(info.get("impliedSharesOutstanding"))
+        if implied_shares and implied_shares > 0:
+            shares, shares_source = implied_shares, "Yahoo implied shares (all share classes)"
+        elif market_cap and market_cap > 0 and main_price and main_price > 0:
+            shares, shares_source = market_cap / main_price, "market value divided by price"
+        else:
+            shares_source = "Yahoo shares outstanding"
+
+        def per_share(value: float) -> str:
+            return f"${value}" if quote_ccy == "USD" else f"{value} {quote_ccy or ''}".strip()
         result = {
             "ticker":       ticker,
             "data_quality": "full",
@@ -512,7 +536,6 @@ def get_quant_metrics(ticker: str) -> dict:
         # Five of twelve large caps probed hit this, so declining is not a
         # niche loss. ROIC, PEG, Sharpe and beta are drawn wholly from one side
         # and are untouched by any of it.
-        market_ccy = info.get("currency")
         fin_ccy    = info.get("financialCurrency")
         ccy_mismatch = bool(market_ccy and fin_ccy and market_ccy != fin_ccy)
         fx_rate = None
@@ -853,15 +876,13 @@ def get_quant_metrics(ticker: str) -> dict:
             # Capping would still print a number, and PEG has no equivalent of
             # "cap and carry on" the way the DCF projection does.
             gaps.gap("peg_ratio", METHODOLOGICAL,
-                     f"Reported {growth_field} is {eps_growth * 100:.0f}%/yr — a recovery off a "
-                     f"small or negative prior-year base, not a rate that repeats. PEG at that "
-                     f"denominator collapses toward 0.0 and would read as deeply undervalued.",
-                     f"Returns once growth settles below {_MAX_PEG_GROWTH * 100:.0f}%/yr and "
-                     f"reflects a run-rate rather than a base effect.")
+                     f"Reported {growth_field} is {eps_growth * 100:.0f}%/yr, above the "
+                     f"{_MAX_PEG_GROWTH * 100:.0f}%/yr up to which PEG is read. At that "
+                     f"denominator it collapses toward 0.0 and would read as deeply undervalued.",
+                     f"Returns once growth settles below {_MAX_PEG_GROWTH * 100:.0f}%/yr.")
             result["quant_flags"].append(
-                f"PEG skipped — reported growth is {eps_growth * 100:.0f}%/yr, almost certainly "
-                f"a base-effect artifact (a small or negative prior-year base), not a durable rate; "
-                f"PEG at that growth is not a meaningful signal"
+                f"PEG skipped — reported growth is {eps_growth * 100:.0f}%/yr; above "
+                f"{_MAX_PEG_GROWTH * 100:.0f}%/yr the ratio is not a meaningful signal"
             )
         elif forward_pe <= 0:
             gaps.gap("peg_ratio", STRUCTURAL,
@@ -911,8 +932,7 @@ def get_quant_metrics(ticker: str) -> dict:
         elif rev_growth is not None:
             growth = rev_growth
             growth_source = {"origin": "info.revenueGrowth",
-                             "note": "FCF series could not support a growth rate (too few years, "
-                                     "or it crosses zero)"}
+                             "note": fcf_growth_blocker(stmts)}
 
         # Both money inputs cross into the trading currency together, so the
         # per-share value comes out in the same units as the price it is
@@ -951,11 +971,11 @@ def get_quant_metrics(ticker: str) -> dict:
                      "Usually returns on the next fundamentals refresh.")
         elif growth is None:
             gaps.gap("dcf", STRUCTURAL,
-                     "No defensible growth rate: the trailing free-cash-flow series crosses zero, "
-                     "so a compound rate through it would be fiction, and no revenue growth was "
-                     "reported as a fallback.",
-                     "Returns once three consecutive years of positive free cash flow are on "
-                     "file, or Yahoo publishes a revenue growth rate.")
+                     f"No defensible growth rate: {fcf_growth_blocker(stmts)}, and no revenue "
+                     f"growth was reported as a fallback.",
+                     "Returns once three years of positive free cash flow are on file with no "
+                     "negative year among the recent ones, or Yahoo publishes a revenue growth "
+                     "rate.")
         elif ccy_mismatch and fx_rate is None:
             # Moved after every existence check above (fcf, shares, growth) —
             # it used to run first, so "every other DCF input is present" in
@@ -975,9 +995,16 @@ def get_quant_metrics(ticker: str) -> dict:
             # a rounded copy of it. Mirrors _compute_dcf()'s own clamp exactly
             # — capped both directions at _MAX_GROWTH_RATE, not floored at 0.
             g_applied = max(min(growth, _MAX_GROWTH_RATE), -_MAX_GROWTH_RATE)
-            dcf_result = _compute_dcf(fcf_market, growth, wacc, net_debt_market, shares)
-            if dcf_result:
-                intrinsic = dcf_result["intrinsic_value"]
+            dcf_result = _compute_dcf(fcf_market, growth, wacc, net_debt_market, shares, units)
+            intrinsic = dcf_result["intrinsic_value"] if dcf_result else None
+            if intrinsic is not None and intrinsic <= 0:
+                gaps.gap("dcf", STRUCTURAL,
+                         "Net debt is larger than the present value of the projected cash "
+                         "flows, so this model leaves nothing per share for shareholders.",
+                         "Returns once net debt falls, or cash flow or its growth rises, far "
+                         "enough for the present value to exceed the debt.")
+            elif dcf_result:
+                dcf_result["assumptions"]["shares_source"] = shares_source
                 result["dcf_intrinsic_value"] = intrinsic
                 result["dcf_assumptions"]     = dcf_result["assumptions"]
                 sources["dcf"] = {
@@ -990,13 +1017,13 @@ def get_quant_metrics(ticker: str) -> dict:
                 gaps.ok("dcf", converted=bool(fx_rate))
 
                 result["dcf_sensitivity"] = _sensitivity(
-                    fcf_market, g_applied, wacc, net_debt_market, shares, price)
+                    fcf_market, g_applied, wacc, net_debt_market, shares, main_price, units)
 
                 if price and price > 0:
                     upside = round(((intrinsic - price) / price) * 100, 1)
                     result["dcf_upside_pct"] = upside
 
-                    implied = _implied_growth(price, fcf_market, wacc, net_debt_market, shares)
+                    implied = _implied_growth(main_price, fcf_market, wacc, net_debt_market, shares)
                     if implied is not None:
                         result["dcf_implied_growth_pct"] = implied
                         trailing = round(growth * 100, 1)
@@ -1007,19 +1034,19 @@ def get_quant_metrics(ticker: str) -> dict:
 
                     if upside > 30:
                         result["quant_flags"].append(
-                            f"DCF: {upside}% upside to intrinsic ${intrinsic} — potential undervaluation"
+                            f"DCF: {upside}% upside to intrinsic {per_share(intrinsic)} — potential undervaluation"
                         )
                     elif upside > 0:
                         result["quant_flags"].append(
-                            f"DCF: {upside}% upside to intrinsic ${intrinsic} — slight margin of safety"
+                            f"DCF: {upside}% upside to intrinsic {per_share(intrinsic)} — slight margin of safety"
                         )
                     elif upside > -30:
                         result["quant_flags"].append(
-                            f"DCF: {abs(upside)}% downside to intrinsic ${intrinsic} — growth priced in"
+                            f"DCF: {abs(upside)}% downside to intrinsic {per_share(intrinsic)} — growth priced in"
                         )
                     else:
                         result["quant_flags"].append(
-                            f"DCF: {abs(upside)}% downside to intrinsic ${intrinsic} — significant premium to DCF value"
+                            f"DCF: {abs(upside)}% downside to intrinsic {per_share(intrinsic)} — significant premium to DCF value"
                         )
             else:
                 gaps.gap("dcf", STRUCTURAL,

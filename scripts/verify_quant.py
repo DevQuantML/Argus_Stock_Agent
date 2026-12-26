@@ -33,8 +33,10 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):        # non-reconfigurable stream
         pass
 
+import yfinance as yf                              # noqa: E402
+
 from config import MY_PORTFOLIO, WATCHLIST          # noqa: E402
-from tools.quant import get_quant_metrics           # noqa: E402
+from tools.quant import _intrinsic, get_quant_metrics  # noqa: E402
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 results: list[tuple[str, str, str, str]] = []
@@ -185,10 +187,50 @@ def verify(ticker: str, held: bool) -> dict:
 
     # -- PEG base-effect gate --
     if q.get("peg_ratio") is None and "PEG skipped" in flags:
-        check(f"{tag} PEG skipped names the base-effect reason",
-              "base-effect" in flags or "base effect" in flags)
+        check(f"{tag} PEG skipped states the growth rate behind it",
+              "%/yr" in flags)
 
     return q
+
+
+# ── Share classes and prices quoted in pence ───────────────────────────────
+def check_live_valuations() -> None:
+    """Companies with several share classes, and one priced in pence.
+
+    A figure Yahoo does not return is a skip that says so, never a pass.
+    """
+    for t in ("GOOGL", "BRK-B", "META"):
+        q = get_quant_metrics(t)
+        a = q.get("dcf_assumptions") or {}
+        info = yf.Ticker(t).info or {}
+        cap, price = info.get("marketCap"), info.get("regularMarketPrice")
+        value = q.get("dcf_intrinsic_value")
+        name = f"[{t}] DCF value x shares used = equity value (1%)"
+        if value is None:
+            why = ((q.get("metric_status") or {}).get("dcf") or {}).get("reason") or q.get("error")
+            check(name, None, info=f"skipped, no DCF value: {str(why)[:90]}")
+            continue
+        # The equity value on its own: one "share" for the whole company.
+        equity = _intrinsic(a["fcf_used"], a["growth_rate_used"], a["discount_rate"],
+                            a["net_debt_used"], 1)
+        check(name, abs(value * a["shares_used"] / equity - 1) < 0.01,
+              info=f"{value} x {a['shares_used']:,} vs {equity:,.0f}")
+        name = f"[{t}] shares used cover every share class (3%)"
+        if not cap or not price:
+            check(name, None, info="skipped, Yahoo returned no market value or price")
+        else:
+            check(name, abs(a["shares_used"] / (cap / price) - 1) < 0.03,
+                  info=f"{a['shares_used']:,} vs market value / price {cap / price:,.0f}")
+
+    q = get_quant_metrics("TSCO.L")
+    upside = q.get("dcf_upside_pct")
+    name = "[TSCO.L] upside is between -90% and +300%"
+    if upside is None:
+        why = ((q.get("metric_status") or {}).get("dcf") or {}).get("reason") or q.get("error")
+        check(name, None, info=f"skipped, no upside figure: {str(why)[:90]}")
+    else:
+        check(name, -90 < upside < 300,
+              info=f"value={q.get('dcf_intrinsic_value')} upside={upside}%")
 
 
 def main() -> int:
@@ -202,6 +244,8 @@ def main() -> int:
     print(f"verify_quant — {len(tickers)} ticker(s), free paths only, no AI spend\n")
 
     check_bookvalue_trap()
+    if not argv:
+        check_live_valuations()
 
     snapshots: dict[str, dict] = {}
     for t, held in tickers:

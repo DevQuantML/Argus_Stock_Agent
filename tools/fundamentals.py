@@ -35,6 +35,7 @@ import math
 import re
 import threading
 import time
+from datetime import date
 
 import yfinance as yf
 
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 # research pipeline already caches its own bundle for 120s, so this mostly
 # absorbs repeat lookups across separate runs on the same ticker.
 _TTL = 900.0
+_MAX_CACHED = 300   # tickers; any visitor can ask for a new one
 
 _cache: dict[str, tuple[float, dict]] = {}
 _cache_lock = threading.Lock()
@@ -84,7 +86,10 @@ def _finite(value) -> float | None:
 
 
 def _find_row(df, candidates: tuple[str, ...]):
-    """Return (row_label, series) for the first candidate present, else (None, None).
+    """Return (row_label, series) for the best candidate row, else (None, None).
+
+    A row whose newest cell is blank gives way to a later candidate filled for
+    that same period; an older period is never borrowed.
 
     Exact case-insensitive match is tried across every candidate before falling
     back to substring, so "Operating Income" is never shadowed by
@@ -96,11 +101,14 @@ def _find_row(df, candidates: tuple[str, ...]):
     labels = [str(i) for i in df.index]
     lowered = [lab.lower() for lab in labels]
 
-    for cand in candidates:
-        target = cand.lower()
-        for lab, low in zip(labels, lowered):
-            if low == target:
-                return lab, df.loc[lab]
+    exact = [lab for cand in candidates
+             for lab, low in zip(labels, lowered) if low == cand.lower()]
+    if exact:
+        # Never on to the substring pass: "Other Non Operating Income Expenses"
+        # would stand in for a blank "Operating Income".
+        filled = (lab for lab in exact if _finite(df.loc[lab].iloc[0]) is not None)
+        lab = next(filled, exact[0])
+        return lab, df.loc[lab]
 
     # Word-boundary substring, not a bare `in` check: a bare substring match
     # let the short candidate "EBIT" match inside an unrelated "EBITDA" (or
@@ -213,6 +221,11 @@ def get_statements(ticker: str) -> dict:
         return {}
 
     with _cache_lock:
+        if ticker not in _cache and len(_cache) >= _MAX_CACHED:
+            for key in [k for k, (at, _) in _cache.items() if now - at >= _TTL]:
+                del _cache[key]
+            while len(_cache) >= _MAX_CACHED:
+                del _cache[min(_cache, key=lambda k: _cache[k][0])]
         _cache[ticker] = (now, data)
     return data
 
@@ -231,6 +244,25 @@ def provenance_of(statements: dict, field: str) -> dict | None:
     if not entry:
         return None
     return {"period": entry.get("period"), "row": entry.get("row"), "source": entry.get("source")}
+
+
+def _years_between(older: dict, newer: dict, fallback: int) -> int:
+    """Whole years between two period ends; blank years in between count."""
+    try:
+        days = (date.fromisoformat(newer["period"]) - date.fromisoformat(older["period"])).days
+    except (KeyError, TypeError, ValueError):
+        return fallback
+    return max(round(days / 365.25), 1)
+
+
+def fcf_growth_blocker(statements: dict, max_years: int = 4) -> str:
+    """Why fcf_cagr() declined, in words the reader is shown."""
+    n = len((statements.get("fcf_series") or [])[:max_years])
+    if n < 3:
+        return (f"only {n} year(s) of free cash flow are on file and a compound rate "
+                f"needs three")
+    return ("the trailing free-cash-flow series crosses zero, so a compound rate "
+            "through it would be fiction")
 
 
 def fcf_cagr(statements: dict, max_years: int = 4) -> dict | None:
@@ -258,7 +290,7 @@ def fcf_cagr(statements: dict, max_years: int = 4) -> dict | None:
     if any((p.get("value") or 0) <= 0 for p in series):
         return None
 
-    years = len(series) - 1
+    years = _years_between(oldest, newest, len(series) - 1)
     try:
         rate = (new_v / old_v) ** (1.0 / years) - 1.0
     except (ValueError, ZeroDivisionError, OverflowError):
