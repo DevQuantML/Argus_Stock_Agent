@@ -146,6 +146,11 @@ export const auth = {
   },
 };
 
+/* A run stopped for want of a price arrives under the same code as a provider
+   that is down, so only the server's wording tells them apart.
+   verify_consistency.py holds this phrase to the server's. */
+export const isNoPrice = (err) => /no price for this ticker/.test(err.message);
+
 export class ApiError extends Error {
   constructor(message, { status = 0, kind = 'generic', code = '', detail = null } = {}) {
     super(message);
@@ -488,6 +493,7 @@ export const adminRequests = ()    => request('/api/admin/requests');
 export const adminApprove  = (id)  => request(`/api/admin/requests/${id}/approve`, { method: 'POST' });
 export const adminDeny     = (id)  => request(`/api/admin/requests/${id}/deny`,    { method: 'POST' });
 export const adminReopen   = (id)  => request(`/api/admin/requests/${id}/reopen`,  { method: 'POST' });
+export const adminDeleteRequest = (id) => request(`/api/admin/access-requests/${id}`, { method: 'DELETE' });
 export const adminGuestKeys= ()    => request('/api/admin/guest-keys');
 export const adminRevoke   = (id)  => request(`/api/admin/guest-keys/${id}/revoke`, { method: 'POST' });
 export const adminRevokeAll= ()    => request('/api/admin/sessions/revoke-all', { method: 'POST' });

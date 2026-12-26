@@ -25,11 +25,24 @@ const RM = window.matchMedia('(prefers-reduced-motion:reduce)').matches;
 const num = (v) =>
   (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
 
-export function money(v, currency = 'USD') {
+/* No default currency: an unknown one leaves the number bare, because a "$"
+   would be a claim. GBp is pence; a code with no symbol here follows the number. */
+function inCurrency(number, currency) {
+  if (!currency) return number;
+  if (currency === 'GBp') return `${number}p`;
+  const sym = { USD: '$', INR: '₹', EUR: '€', GBP: '£' }[currency];
+  return sym ? sym + number : `${number} ${currency}`;
+}
+
+/* The currency a sum over these rows is in: null when they differ. */
+export const sharedCurrency = (rows) =>
+  (rows.every(r => r.currency === rows[0].currency) && rows[0]?.currency) || null;
+
+export function money(v, currency) {
   const n = num(v);
   if (n === null) return '—';
-  const sym = { USD: '$', INR: '₹', EUR: '€', GBP: '£' }[currency] || '';
-  return sym + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return inCurrency(
+    n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), currency);
 }
 
 export function pct(v, digits = 2, signed = true) {
@@ -38,14 +51,15 @@ export function pct(v, digits = 2, signed = true) {
   return `${signed && n > 0 ? '+' : ''}${n.toFixed(digits)}%`;
 }
 
-export function compact(v) {
+export function compact(v, currency) {
   const n = num(v);
   if (n === null) return '—';
   const a = Math.abs(n);
-  if (a >= 1e12) return `$${(n / 1e12).toFixed(2)}T`;
-  if (a >= 1e9)  return `$${(n / 1e9).toFixed(2)}B`;
-  if (a >= 1e6)  return `$${(n / 1e6).toFixed(1)}M`;
-  return `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+  const short = a >= 1e12 ? `${(n / 1e12).toFixed(2)}T`
+              : a >= 1e9  ? `${(n / 1e9).toFixed(2)}B`
+              : a >= 1e6  ? `${(n / 1e6).toFixed(1)}M`
+              : n.toLocaleString('en-US', { maximumFractionDigits: 0 });
+  return inCurrency(short, currency);
 }
 
 const tone = (v) => (num(v) === null ? '' : num(v) >= 0 ? 'pos' : 'neg');
@@ -486,14 +500,16 @@ export function renderWatchFooter(rows, totals) {
   }
 
   const pnl = $('watch-pnl');
-  if (pnl && !totals) {               // no book, so no figure left from one
+  // The totals cover the priced holdings only: with none, there is no figure.
+  const priced = rows.filter(r => r.held && r.last !== null);
+  if (pnl && (!totals || !priced.length)) {   // nor is one left from an earlier book
     pnl.textContent = '—';
     pnl.className = 'tabnum dim';
   } else if (pnl) {
     const v = num(totals.unrealized_pnl);
     const p = num(totals.unrealized_pnl_pct);
     pnl.textContent = v === null ? '—'
-      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v))} (${pct(p)})`;
+      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v), sharedCurrency(priced))} (${pct(p)})`;
     pnl.className = `tabnum ${tone(v)}`;
   }
 }
@@ -711,10 +727,10 @@ const METRICS = {
     key: 'dcf',
     label: 'DCF VALUE',
     help: 'Discounted Cash Flow — what the business is worth based on the cash it should generate over five years. Above the current price suggests undervaluation.',
-    read: (q, s) => {
+    read: (q) => {
       const v = num(q.dcf_intrinsic_value); if (v === null) return null;
       const up = num(q.dcf_upside_pct);
-      return { value: money(v, s?.currency), t: up === null ? '' : up >= 0 ? 'pos' : 'neg',
+      return { value: money(v, q.currencies?.price), t: up === null ? '' : up >= 0 ? 'pos' : 'neg',
                sub: up === null ? 'vs price' : `${pct(up)} ${up >= 0 ? 'upside' : 'downside'}`,
                bar: up === null ? 50 : Math.max(4, Math.min(100, 50 + up / 2)) };
     },
@@ -791,16 +807,6 @@ const METRICS = {
 
 const fmtPct1 = (v) => (num(v) === null ? '—' : `${Number(v).toFixed(1)}%`);
 
-/* compact() prefixes a currency symbol. A share count is not money. */
-const countCompact = (v) => {
-  const n = num(v);
-  if (n === null) return '—';
-  const a = Math.abs(n);
-  if (a >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (a >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  return n.toLocaleString('en-US', { maximumFractionDigits: 0 });
-};
-
 function sensitivityTable(grid, price, ccy) {
   /* Built as 3 discount rates × 3 growth rates in that nesting order. Anything
      other than a full grid means cells were dropped, and a partial table would
@@ -838,7 +844,7 @@ export function renderDcfDisclosure(container, quant, stock) {
   const a = q.dcf_assumptions;
   if (!a) return;
 
-  const ccy = stock?.currency;
+  const { price: ccy, amounts } = q.currencies || {};
   const src = q.sources || {};
   const box = el('div', 'qdisc');
 
@@ -865,7 +871,7 @@ export function renderDcfDisclosure(container, quant, stock) {
   const line = (k, v) => { rows.append(el('span', 'k', k)); rows.append(el('span', 'v', v)); };
 
   const fcfSrc = src.fcf || {};
-  line('Free cash flow', `${compact(a.fcf_used)}${fcfSrc.period ? `  ·  FY ${fcfSrc.period}` : ''}`);
+  line('Free cash flow', `${compact(a.fcf_used, amounts)}${fcfSrc.period ? `  ·  FY ${fcfSrc.period}` : ''}`);
   if (fcfSrc.origin) line('FCF source', fcfSrc.origin);
 
   /* A converted DCF is a different claim from a native one — the reader is
@@ -887,12 +893,18 @@ export function renderDcfDisclosure(container, quant, stock) {
   const rSrc = src.discount_rate || {};
   line('Discount rate', `${fmtPct1(a.discount_rate * 100)}`
     + (rSrc.method === 'capm' ? `  ·  CAPM, beta ${rSrc.beta}` : '  ·  flat fallback'));
-  line('Net debt', compact(a.net_debt_used));
-  line('Shares', countCompact(a.shares_used));
+  line('Net debt', compact(a.net_debt_used, amounts));
+  line('Shares', compact(a.shares_used));   // a count, so no currency
   box.append(rows);
 
   const table = sensitivityTable(q.dcf_sensitivity, num(stock?.price), ccy);
-  if (table) box.append(table);
+  if (table) {
+    box.append(table);
+    if (q.dcf_sensitivity.some(c => num(c.intrinsic) === 0)) {
+      box.append(el('div', 'qsens-note',
+        `${money(0, ccy)}: at that rate and growth, the debt is larger than the cash flows are worth.`));
+    }
+  }
 
   container.appendChild(box);
 }
@@ -1065,10 +1077,14 @@ export function openInspector(sym, stock, quant) {
 
   body.append(el('div', 'ins-sec', 'MARKET'));
   body.append(row('Last', money(price, ccy)));
+  // Only once the answer is in: the panel opens empty while it loads.
+  if (price === null && stock?.ticker) {
+    body.append(el('div', 'hint', 'No live price for this ticker right now.'));
+  }
   body.append(row('52w high', money(stock?.['52w_high'], ccy)));
   body.append(row('52w low', money(stock?.['52w_low'], ccy)));
   body.append(row('From high', pct(stock?.pct_from_52w_high), tone(stock?.pct_from_52w_high)));
-  body.append(row('Market cap', compact(stock?.market_cap)));
+  body.append(row('Market cap', compact(stock?.market_cap, quant?.currencies?.amounts)));
   body.append(row('Analyst target', money(stock?.analyst_target, ccy)));
 
   if (mp) {
@@ -1119,7 +1135,7 @@ export function openInspector(sym, stock, quant) {
   const q = quant || {};
   if (Object.keys(q).length) {
     body.append(el('div', 'ins-sec', 'QUANT'));
-    body.append(row('DCF value', money(q.dcf_intrinsic_value, ccy)));
+    body.append(row('DCF value', money(q.dcf_intrinsic_value, q.currencies?.price)));
     body.append(row('DCF upside', pct(q.dcf_upside_pct), tone(q.dcf_upside_pct)));
     body.append(row('Implied growth', q.dcf_implied_growth_pct === undefined || q.dcf_implied_growth_pct === null
       ? '—' : `${Number(q.dcf_implied_growth_pct).toFixed(1)}%`));
@@ -1148,14 +1164,10 @@ export function openInspector(sym, stock, quant) {
     const roicSrc = src.roic;
     if (roicSrc) {
       body.append(el('div', 'ins-sec', 'ROIC INPUTS'));
-      /* These come off the filings, so they are in the reporting currency —
-         which is not the trading currency for an ADR. Say so, because
-         compact() stamps a dollar sign on everything. */
-      if (q.currency_mismatch?.financial) {
-        body.append(row('Reported in', q.currency_mismatch.financial));
-      }
-      body.append(row('Operating income', compact(roicSrc.operating_income)));
-      body.append(row('Invested capital', compact(roicSrc.invested_capital)));
+      // Straight off the filings, so not the trading currency for an ADR.
+      const filed = q.currencies?.statements;
+      body.append(row('Operating income', compact(roicSrc.operating_income, filed)));
+      body.append(row('Invested capital', compact(roicSrc.invested_capital, filed)));
       body.append(row('Tax rate', roicSrc.tax_rate === undefined ? '—' : `${(roicSrc.tax_rate * 100).toFixed(1)}%`));
       if (roicSrc.tax_rate_source) body.append(row('Tax basis', roicSrc.tax_rate_source));
       if (roicSrc.operating_income_period) body.append(row('Fiscal period', roicSrc.operating_income_period));
