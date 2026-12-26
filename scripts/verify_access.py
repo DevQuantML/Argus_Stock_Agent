@@ -1491,6 +1491,32 @@ def main():
         check(f"a {bad} Brent quote is no price", brent(None, {"regularMarketPrice": bad}), None)
     check("an ordinary Brent close is read", brent(74.3, {}), 74.3)
 
+    nan, inf = float("nan"), float("inf")
+    for bad in (None, nan, inf):
+        check(f"a Brent close of {bad} falls through to the quote",
+              brent(bad, {"regularMarketPrice": 71.0, "previousClose": 70.0}), 71.0)
+        check(f"a Brent quote of {bad} falls through to the previous close",
+              brent(nan, {"regularMarketPrice": bad, "previousClose": 70.0}), 70.0)
+    check("no usable Brent source is no price",
+          brent(nan, {"regularMarketPrice": inf, "previousClose": nan}), None)
+
+    real_yf = stock_data.yf.Ticker
+
+    def stock_price(**info):
+        stock_data.yf.Ticker = lambda _symbol: type("T", (), {"info": {"shortName": "S", **info}})()
+        try:
+            return stock_data.get_price_and_fundamentals("AAPL").get("price")
+        finally:
+            stock_data.yf.Ticker = real_yf
+
+    for bad in (None, nan, inf):
+        check(f"a market price of {bad} falls through to the current price",
+              stock_price(regularMarketPrice=bad, currentPrice=12.0, previousClose=11.0), 12.0)
+        check(f"...and then to the previous close ({bad})",
+              stock_price(regularMarketPrice=bad, currentPrice=bad, previousClose=11.0), 11.0)
+    check("no usable price source is no price",
+          stock_price(regularMarketPrice=nan, currentPrice=inf, previousClose=nan), None)
+
     section("SQLite — a failed write does not block the next one")
     api._rate_limit_store.clear()
     free_id, _, _ = store.create_guest_key("after-failure")

@@ -247,13 +247,13 @@ def main():
         store.save_research_run(f"OW{i}", "synthesis", "owner", None, {})
     check("the owner has no total limit", len(saved("owner", None)) - before_owner, 105)
 
-    section("preview runs — two server copies cannot allow a sixth")
+    section("preview runs — two server copies share one allowance")
     import importlib.util
     spec = importlib.util.spec_from_file_location("store_second", store.__file__)
     second = importlib.util.module_from_spec(spec)     # own lock, own connection
     spec.loader.exec_module(second)
     second._connect()
-    over = 0
+    wrong, raised = [], []
     for n in range(20):
         hid = store.find_or_create_derived_key(f"hr_race_{n}")["id"]
         for t in "ABCD":
@@ -261,16 +261,22 @@ def main():
         gate = threading.Barrier(2)
 
         def _race(copy, ticker):
-            gate.wait()
-            copy.consume_run_unit(hid, ticker, "court", "court")
+            try:
+                gate.wait(timeout=10)
+                copy.consume_run_unit(hid, ticker, "court", "court")
+            except Exception as exc:  # noqa: BLE001 — a thread would only print it
+                raised.append(type(exc).__name__)
 
         pair = [threading.Thread(target=_race, args=a) for a in ((store, "E"), (second, "F"))]
         for t in pair:
             t.start()
         for t in pair:
             t.join()
-        over += store.hr_usage(hid)["runs_used"] > 5
-    check("the fifth run is claimed once in 20 races", over, 0)
+        used = store.hr_usage(hid)["runs_used"]
+        if used != 5:
+            wrong.append(used)
+    check("neither copy fails in 20 races", raised, [])
+    check("the fifth run is claimed exactly once in each", wrong, [])
     second._reset_conn()
 
     section("preview key — reset makes a revoked key usable again")

@@ -110,10 +110,10 @@ def get_price_and_fundamentals(ticker: str) -> dict:
             return {"ticker": ticker, "error": "unexpected response format"}
 
         # ── Current price — try multiple fields (yfinance field names vary) ─
-        price = _safe_float(
-            info.get("regularMarketPrice")
-            or info.get("currentPrice")
-            or info.get("previousClose")
+        price = (
+            _safe_float(info.get("regularMarketPrice"))
+            or _safe_float(info.get("currentPrice"))
+            or _safe_float(info.get("previousClose"))
         )
 
         # ── 52-week range ──────────────────────────────────────────────────

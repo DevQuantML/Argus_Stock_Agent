@@ -23,7 +23,9 @@ _BRENT_TICKER = "BZ=F"
 
 
 def _price(value) -> float:
-    """Rounded price, or None for NaN and infinity, which JSON cannot carry."""
+    """Rounded price, or None when missing, NaN or infinite."""
+    if value is None:
+        return None
     number = float(value)
     return round(number, 2) if math.isfinite(number) else None
 
@@ -48,9 +50,9 @@ def get_brent_price() -> float:
         hist = brent.history(period="1d")
 
         if hist is not None and not hist.empty:
-            close_val = hist["Close"].iloc[-1]
-            if close_val is not None:
-                return _price(close_val)
+            close = _price(hist["Close"].iloc[-1])
+            if close is not None:
+                return close
 
         # Fallback to info dict
         info = brent.info
@@ -60,9 +62,10 @@ def get_brent_price() -> float:
             )
             return None
 
-        price = info.get("regularMarketPrice") or info.get("previousClose")
-        if price is not None:
-            return _price(price)
+        for field in ("regularMarketPrice", "previousClose"):
+            price = _price(info.get(field))
+            if price:
+                return price
 
         logger.debug(
             "get_brent_price: no price field found in info dict (keys=%s)",

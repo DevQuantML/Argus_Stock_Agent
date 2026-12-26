@@ -239,8 +239,8 @@ StoredText = Annotated[str, BeforeValidator(_storable)]
 
 @app.exception_handler(RequestValidationError)
 async def _refused_body(request: Request, exc: RequestValidationError):
-    # FastAPI's own answer repeats the input back. NaN and broken Unicode cannot
-    # be written to JSON, so that turns a 422 into a 500. Leave the input out.
+    # Unlike FastAPI's own answer, leave the input out: a refused value may be
+    # one that JSON cannot carry.
     return JSONResponse(status_code=422, content={"detail": [
         {k: e[k] for k in ("type", "loc", "msg") if k in e} for e in exc.errors()]})
 
@@ -2744,13 +2744,24 @@ def api_profile_save(body: ProfileBody, ctx: AuthCtx = Depends(require_writer)):
 
 # ── Positions & watchlist CRUD ─────────────────────────────────────────────
 
+# Far above any real holding, and small enough that the sums made from them
+# stay ordinary numbers.
+_MAX_SHARES = 1e12
+_MAX_PRICE = 1e9
+
+
+def _within(limit: float):
+    """An optional finite number no larger than `limit`, whatever its sign."""
+    return Field(default=None, ge=-limit, le=limit, allow_inf_nan=False)
+
+
 class PositionBody(BaseModel):
     ticker:    StoredText = Field(max_length=16)
-    shares:    float | None = Field(default=None, allow_inf_nan=False)
-    avg_cost:  float | None = Field(default=None, allow_inf_nan=False)
+    shares:    float | None = _within(_MAX_SHARES)
+    avg_cost:  float | None = _within(_MAX_PRICE)
     buy_date:  StoredText | None = Field(default=None, max_length=10)
-    stop_loss: float | None = Field(default=None, allow_inf_nan=False)
-    trim_at:   float | None = Field(default=None, allow_inf_nan=False)
+    stop_loss: float | None = _within(_MAX_PRICE)
+    trim_at:   float | None = _within(_MAX_PRICE)
     thesis:    StoredText = Field(default="", max_length=2000)
     sector:    StoredText = Field(default="", max_length=80)
 

@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS meta (
 # holds from the very first write rather than however long until a sweep
 # next runs.
 RESEARCH_HISTORY_LIMIT = 20
-# And across all tickers for one guest or preview key: tickers are free to invent.
+# And a total for one guest or preview key.
 RESEARCH_TOTAL_LIMIT = 100
 
 _now = lambda: datetime.now(timezone.utc).isoformat()
@@ -302,8 +302,8 @@ def _rows(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
 
 
 def _exec(sql: str, args: tuple = ()) -> None:
-    # `with conn` commits, or rolls back if the statement fails. A failed write
-    # left open would make the next BEGIN IMMEDIATE fail too.
+    # `with conn` commits, or rolls back if the statement fails, so the
+    # connection is ready for the next write.
     with _lock, _connect() as c:
         c.execute(sql, args)
 
@@ -1167,8 +1167,7 @@ def create_access_request(email: str, email_norm: str, note: str,
     not turn a verified request back into one that mints a guest key.
     """
     with _lock, _connect() as c:
-        # Each way in has its own queue, so filling the public form cannot
-        # close Google sign-up, or the other way round.
+        # Each way in has its own queue and its own limits.
         pending = c.execute(
             "SELECT COUNT(*) FROM access_requests WHERE status = 'pending' AND via = ?", (via,)
         ).fetchone()[0]

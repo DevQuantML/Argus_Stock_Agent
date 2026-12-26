@@ -75,6 +75,7 @@ def main():
     account_routes(api, accounts, store)
     queues(api, store)
     unstorable(api, store)
+    limits(api, store)
 
 
 def approve(store, email):
@@ -602,7 +603,7 @@ def account_routes(api, accounts, store):
 def queues(api, store):
     from fastapi.testclient import TestClient
     from tools import google_login
-    section("7. a full request form does not close Google sign-up, nor the reverse")
+    section("8. the request form and Google sign-up have separate queues")
     fake = FakeGoogle()
     google_login.urllib.request.urlopen = fake
 
@@ -637,7 +638,7 @@ def queues(api, store):
 def unstorable(api, store):
     from fastapi.testclient import TestClient
     from tools import google_login
-    section("8. values that cannot be stored")
+    section("9. values that cannot be stored")
     fake = FakeGoogle()
     google_login.urllib.request.urlopen = fake
     approve(store, "val@example.com")
@@ -689,6 +690,42 @@ def unstorable(api, store):
     check("synthesis text is cleaned too", got, ("abc", "", "", "ok"))
     r = post(anyone, "/api/access-request", '{"note":"\\ud800","email":5}')
     check("a refused body holding them is still answered", r.status_code, 422)
+
+
+def limits(api, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("10. how large a holding's numbers may be")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    approve(store, "big@example.com")
+    customer = TestClient(api.app, raise_server_exceptions=False)
+    sign_in(customer, fake, "g-big", "big@example.com", "Big")
+    owner = TestClient(api.app, raise_server_exceptions=False,
+                       headers={"X-Agent-Key": "harness-only-secret"})
+    top = {"shares": 1e12, "avg_cost": 1e9, "stop_loss": 1e9, "trim_at": 1e9}
+
+    for who, client in (("owner", owner), ("customer", customer)):
+        def post(ticker, **fields):
+            api._rate_limit_store.clear()
+            return client.post("/api/positions", json={"ticker": ticker, **fields}).status_code
+
+        for field, limit in top.items():
+            for sign in (1, -1):
+                check(f"{who}: {field} above {sign * limit:g} in size is refused",
+                      post("OVER", **{field: sign * limit * 1.001}), 422)
+        check(f"{who}: the limits are accepted",
+              post("TOP", buy_date="2020-01-01", **top), 200)
+        check(f"{who}: so are the negative ones",
+              post("LOW", buy_date="2020-01-01", **{k: -v for k, v in top.items()}), 200)
+        for held in ("LOW", "TOP"):
+            api._rate_limit_store.clear()
+            r = client.get("/api/portfolio/analytics")
+            tickers = [x["ticker"] for x in r.json().get("positions", [])]
+            check(f"{who}: analytics answers with {held} held", (r.status_code, held in tickers),
+                  (200, True))
+            client.delete(f"/api/positions/{held}")
+        client.delete("/api/positions/OVER")
 
 
 def report():
