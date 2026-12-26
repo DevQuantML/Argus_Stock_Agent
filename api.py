@@ -31,11 +31,12 @@ Hardening applied:
 """
 
 import hmac
+import ipaddress
 import logging
 import os
 import re
+import threading
 import time
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -215,6 +216,10 @@ app = FastAPI(
     description="Personal institutional-grade research agent with Brent crude framework",
     version="1.0.0",
     lifespan=_lifespan,
+    # No generated API pages: they would list every route to anyone.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 @app.exception_handler(DatabaseUnavailable)
@@ -320,14 +325,30 @@ async def add_security_headers(request: Request, call_next):
 
 
 # ── Task 3: In-memory rate limiter ────────────────────────────────────────
-# Stores {ip: [timestamp, timestamp, ...]} for a rolling 60-second window.
-# No external packages — plain dict + time.time().
+# Stores {bucket:visitor: [timestamp, ...]} over each bucket's rolling window.
+# No external packages — plain dict + time.time(). The dict's insertion order
+# is the order of last use.
 
 _RATE_LIMIT_MAX      = 20    # requests
 _RATE_LIMIT_WINDOW   = 60    # seconds
-_RATE_LIMIT_IP_CAP   = 500   # max unique IPs tracked — prevents memory exhaustion
-                              # from IP-spoofing / scanner floods
-_rate_limit_store: dict[str, list[float]] = defaultdict(list)
+_RATE_LIMIT_IP_CAP   = 10_000  # keys kept per store, to bound memory
+_rate_limit_store: dict[str, list[float]] = {}
+# Sync routes run in a thread pool, the middleware on the event loop.
+_limiter_lock = threading.Lock()
+
+
+def _recent_hits(store: dict[str, list[float]], key: str,
+                 window: int, now: float) -> list[float]:
+    """The key's timestamps inside `window`, marking it most recently used.
+
+    A full store forgets the key unused for longest, so a new visitor is never
+    turned away. The caller holds _limiter_lock.
+    """
+    hits = store.pop(key, [])          # out and back in: now the newest
+    while len(store) >= _RATE_LIMIT_IP_CAP:
+        del store[next(iter(store))]
+    store[key] = [t for t in hits if t > now - window]
+    return store[key]
 
 
 def _trusted_hops() -> int:
@@ -376,6 +397,21 @@ def _forwarded_value(request: Request, header: str) -> str | None:
     return parts[-hops]
 
 
+def _visitor(address: str) -> str:
+    """What counts as one visitor. One home or phone is given a whole IPv6 /64,
+    so that is one visitor. Anything that is not an address is kept as it is.
+    """
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])   # drop any zone
+    except ValueError:
+        return address
+    if ip.version == 4:
+        return address
+    if ip.ipv4_mapped:
+        return str(ip.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+
+
 def _client_ip(request: Request) -> str:
     """Identify the caller for rate-limiting purposes.
 
@@ -386,12 +422,12 @@ def _client_ip(request: Request) -> str:
     """
     fwd = _forwarded_value(request, "X-Forwarded-For")
     if fwd:
-        return fwd[:64]
-    return request.client.host if request.client else "unknown"
+        return _visitor(fwd[:64])
+    return _socket_ip(request)
 
 
 def _socket_ip(request: Request) -> str:
-    """The raw TCP peer, ignoring every forwarded header.
+    """The raw TCP peer (as _visitor() counts it), ignoring every forwarded header.
 
     Cannot be spoofed by a client at any distance, because it is the address
     packets actually came from. Behind a proxy this collapses to the proxy's
@@ -399,7 +435,7 @@ def _socket_ip(request: Request) -> str:
     right as a backstop on failed authentication: even a caller who fabricates
     a perfect X-Forwarded-For chain still shares one bucket here.
     """
-    return request.client.host if request.client else "unknown"
+    return _visitor(request.client.host) if request.client else "unknown"
 
 
 def _is_https(request: Request) -> bool:
@@ -423,7 +459,6 @@ def _check_rate_limit(ip: str, bucket: str = "auth",
                       window: int = _RATE_LIMIT_WINDOW) -> bool:
     """
     Returns True if the request should be allowed, False if rate-limited.
-    Prunes stale timestamps on every call (O(n) but trivial at this scale).
 
     `bucket` namespaces the key, so different classes of route meter
     independently. That independence is the point: the middleware meters every
@@ -432,39 +467,15 @@ def _check_rate_limit(ip: str, bucket: str = "auth",
     that was actually sized for it. With separate buckets the effective limit is
     simply the tighter of the two, which is the intended behaviour.
 
-    Memory cap: once the store holds _RATE_LIMIT_IP_CAP unique keys, new unseen
-    keys are rejected until old entries are pruned. This prevents an attacker
-    from exhausting memory by sending requests from millions of spoofed IPs.
+    A refused request still counts as use, so a visitor who keeps asking is
+    not forgotten and let back in.
     """
-    key = f"{bucket}:{ip}"
     now = time.time()
-    cutoff = now - window
-
-    # Prune this key's stale timestamps
-    _rate_limit_store[key] = [t for t in _rate_limit_store[key] if t > cutoff]
-
-    # If this is a new key and we're at the cap, do a global prune first
-    if key not in _rate_limit_store or not _rate_limit_store[key]:
-        if len(_rate_limit_store) >= _RATE_LIMIT_IP_CAP:
-            # Remove all keys whose windows have fully expired
-            expired = [
-                k for k, v in _rate_limit_store.items()
-                if not v or all(t <= cutoff for t in v)
-            ]
-            for k in expired:
-                del _rate_limit_store[k]
-            # If still at cap after pruning, reject the new key
-            if len(_rate_limit_store) >= _RATE_LIMIT_IP_CAP:
-                logger.warning(
-                    "rate_limit: store at capacity (%d), rejecting new key %s",
-                    _RATE_LIMIT_IP_CAP, key,
-                )
-                return False
-
-    if len(_rate_limit_store[key]) >= limit:
-        return False
-
-    _rate_limit_store[key].append(now)
+    with _limiter_lock:
+        hits = _recent_hits(_rate_limit_store, f"{bucket}:{ip}", window, now)
+        if len(hits) >= limit:
+            return False
+        hits.append(now)
     return True
 
 
@@ -489,10 +500,9 @@ _PATH_BUDGETS: tuple[tuple[str, str, int, int], ...] = (
     ("/api/news",       "market", 30, 60),
     ("/api/earnings",   "market", 30, 60),
     # A public form that writes to disk needs a far tighter bound than the
-    # default 60/min. The hour-long window means these bucket keys live an hour
-    # in _rate_limit_store, so a wide flood can fill the 500-key cap and start
-    # fail-closing new IPs — acceptable here, and the persistent caps in
-    # store.create_access_request() are the defence that survives a restart.
+    # default 60/min. A full _rate_limit_store can forget a count before its
+    # hour is up; the persistent caps in store.create_access_request() are the
+    # defence that holds regardless, and survives a restart.
     ("/api/access-request", "signup", 5, 3600),
     # Anonymous and opt-in (ALLOW_BYOK_VISITORS) — no session, no owner
     # entitlement standing behind it. The AI spend is the visitor's own, but
@@ -550,7 +560,7 @@ def _budget_for(path: str) -> tuple[str, int, int] | None:
 _AUTH_FAIL_MAX        = 10     # failed unlocks per visitor ...
 _AUTH_FAIL_MAX_SHARED = 100    # ... and per socket peer ...
 _AUTH_FAIL_WINDOW     = 900    # ... in 15 minutes
-_auth_fail_store: dict[str, list[float]] = defaultdict(list)
+_auth_fail_store: dict[str, list[float]] = {}
 
 
 def _auth_fail_buckets(request: Request) -> tuple[tuple[str, int], ...]:
@@ -567,15 +577,11 @@ def _auth_failures_exceeded(request: Request) -> bool:
 
 
 def _record_auth_failure(request: Request) -> None:
-    """Count one failed unlock, pruning the store so it cannot grow unbounded."""
+    """Count one failed unlock."""
     now = time.time()
-    cutoff = now - _AUTH_FAIL_WINDOW
-    if len(_auth_fail_store) >= _RATE_LIMIT_IP_CAP:
-        for k in [k for k, v in _auth_fail_store.items()
-                  if not v or all(t <= cutoff for t in v)]:
-            del _auth_fail_store[k]
-    for key, _limit in _auth_fail_buckets(request):
-        _auth_fail_store[key] = [t for t in _auth_fail_store[key] if t > cutoff] + [now]
+    with _limiter_lock:
+        for key, _limit in _auth_fail_buckets(request):
+            _recent_hits(_auth_fail_store, key, _AUTH_FAIL_WINDOW, now).append(now)
 
 
 # ── Task 3: API key auth dependency ───────────────────────────────────────
