@@ -31,7 +31,7 @@ from config import BRENT_LEVELS
 from tools.gemini_native import GeminiNativeClient
 from tools.oil_price import get_brent_signal
 from tools.quant import get_quant_metrics
-from tools.stock_data import get_price_and_fundamentals
+from tools.stock_data import _live_book, add_book_context, get_price_and_fundamentals
 from tools.validator import (
     _MAX_QUESTION_LEN,
     guard_tool_output,
@@ -1213,27 +1213,11 @@ def run_perplexity_research(ticker: str, question: str | None = None,
     logger.info("run_perplexity_research: gathering local data for %s (provider=%s)", ticker, provider)
     stock, quant, brent, context = _get_local_bundle(ticker)
 
-    # get_price_and_fundamentals() injects the operator's real position
-    # whenever the ticker matches a live holding — correct for the owner's
-    # OWN authenticated call (no override), the exact bug already fixed once
-    # for run_demo()'s public /api/demo/{ticker}. `override` truthy means
-    # this call is funded by a caller-supplied key, not the owner's own
-    # configured provider — the anonymous one-shot BYOK route
-    # (GET /api/byok/{ticker}) reaches this with NO session at all, so
-    # without this strip, any caller who could guess a ticker the operator
-    # holds got back real shares, cost basis, thesis text and stop-loss —
-    # live-verified against a real deploy, not caught by review. Model
-    # Court also passes override (it is BYOK too, just session-gated), so an
-    # authenticated owner loses their own position context there as well —
-    # an accepted, minor UX cost for one invariant ("BYOK-funded research
-    # never carries book context") rather than two different rules for two
-    # different override callers.
-    if override:
-        stock = {k: v for k, v in stock.items() if k not in ("my_position", "watchlist")}
-    else:
-        # The prompt half of the same rule. Stripping `stock` above only ever
-        # cleaned the JSON RESPONSE; the book was still reaching the provider
-        # inside `context` until _book_block() split it out. See its docstring.
+    # The shared bundle carries nobody's book. Only the operator's own run
+    # (no `override`) gets theirs, in the returned `stock` and in the prompt;
+    # a run on a caller-supplied key gets neither.
+    if not override:
+        stock = add_book_context(stock, *_live_book())
         context += _book_block(ticker, _caller_book(override, None))
 
     # ── Step 5: Main research ──────────────────────────────────────────────
@@ -1605,13 +1589,6 @@ def run_demo(ticker: str) -> dict:
     # Shares the cached bundle with the research modules, so the price shown in
     # the UI and the price the LLM reasons about are the same snapshot.
     stock, quant, brent, _context = _get_local_bundle(ticker)
-
-    # /api/demo is public and unauthenticated — get_price_and_fundamentals()
-    # is shared with the authenticated portfolio/research paths and injects
-    # real position/watchlist context whenever the ticker matches a live
-    # holding. Strip it here so the public demo never carries the operator's
-    # book, regardless of which ticker a caller asks for.
-    stock = {k: v for k, v in stock.items() if k not in ("my_position", "watchlist")}
 
     return {
         "ticker":    ticker,

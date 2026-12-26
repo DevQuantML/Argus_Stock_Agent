@@ -380,11 +380,10 @@ def main():
 
     # ── 6. /api/demo must never carry the operator's real book ────────────
     # get_price_and_fundamentals() is shared between the public, unauthenticated
-    # demo path and the authenticated portfolio/research paths, and it injects
-    # real position/watchlist context whenever the ticker matches a live
-    # holding. run_demo() must strip that before /api/demo/{ticker} returns —
-    # this seeds a real position and watchlist entry and proves an anonymous
-    # caller who guesses the ticker gets neither.
+    # demo path and the authenticated portfolio/research paths, and its result
+    # is cached. It must be market data only; a book is added afterwards, for a
+    # caller entitled to one. This seeds a real position and watchlist entry
+    # and proves an anonymous caller who guesses the ticker gets neither.
     import store
     store._conn = None  # reconnect against the scratch ARGUS_DB set at import time
 
@@ -395,6 +394,12 @@ def main():
         "tranches": [], "thesis": secret_thesis, "sector": "Technology",
     })
     store.add_watch("MSFT", note=secret_watch_note)
+
+    from tools.stock_data import get_price_and_fundamentals
+    for held in ("AAPL", "MSFT"):
+        shared = get_price_and_fundamentals(held)
+        check(f"shared price data for {held} names no holding",
+              [k for k in ("my_position", "watchlist") if k in shared], [])
 
     r_demo_pos = client.get("/api/demo/AAPL")
     check("demo mode for a held ticker still returns 200", r_demo_pos.status_code, 200)
@@ -436,11 +441,9 @@ def main():
     # my_position/watchlist at all, on ANY caller. Found live: a real deploy,
     # queried anonymously with no session and a throwaway fake key, returned
     # the operator's real shares, cost basis, and thesis text in the JSON.
-    # run_perplexity_research() now strips both whenever `override` is
-    # truthy (a caller-supplied key, never the owner's own configured
-    # provider) — this exercises the REAL function end to end, stubbing only
-    # the network call (_call), not run_perplexity_research itself, so the
-    # strip actually has to fire for this to pass.
+    # run_perplexity_research() now adds them only for a run without
+    # `override` (the owner's own configured provider) — this exercises the
+    # REAL function end to end, stubbing only the network call (_call).
     import tools.perplexity_research as pr_mod
     prev_byok = os.getenv("ALLOW_BYOK_VISITORS")
     os.environ["ALLOW_BYOK_VISITORS"] = "1"

@@ -104,6 +104,7 @@ from tools.setup_wizard import (
     write_env_key,
 )
 from tools.stock_data import (
+    add_book_context,
     get_news,
     get_next_earnings,
     get_price_and_fundamentals,
@@ -1185,7 +1186,7 @@ def api_portfolio():
                 "currency": data.get("currency", "USD"),
                 "pct_from_52w_high": data.get("pct_from_52w_high"),
                 "analyst_target":    data.get("analyst_target"),
-                "my_position":       data.get("my_position"),
+                "my_position":       add_book_context(data, book, {}).get("my_position"),
             }
             if "error" in data:
                 position["error"] = data["error"]
