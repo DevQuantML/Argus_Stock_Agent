@@ -583,6 +583,27 @@ def main():
                   (row["price"], held.get("unrealized_pnl_pct", 0), held.get("distance_to_stop", 0),
                    bool(row.get("error")), body["totals"]["market_value"]),
                   (None, None, None, True, 0.0))
+        # The average cost is shown beside the currency, so a price that did not
+        # load must not leave the row saying dollars: the holding may be in pence.
+        def held_rows():
+            api._rate_limit_store.clear()  # these calls are not the limiter's test
+            return [next(p for p in auth_client.get(path).json()["positions"]
+                         if p["ticker"] == "AAPL")
+                    for path in ("/api/portfolio", "/api/portfolio/analytics")]
+
+        def in_currency(ccy):
+            return lambda t: {"ticker": t, "name": "Fake Co", "price": 120.0, "currency": ccy}
+
+        for how, lookup, want in (
+                ("fails", down, None), ("raises", raises, None),
+                ("finds no price", lambda t: {"ticker": t, "price": None, "currency": None}, None),
+                ("loads in pence", in_currency("GBp"), "GBp"),
+                ("loads in dollars", in_currency("USD"), "USD")):
+            with mock.patch.object(api, "get_price_and_fundamentals", lookup), \
+                    mock.patch.object(api, "get_brent_signal", lambda: {"error": "x"}):
+                rows = held_rows()
+            check(f"a lookup that {how}: portfolio and analytics rows say currency {want}",
+                  [r.get("currency", "not said") for r in rows], [want] * 2)
         auth_client.delete("/api/session")  # do not leak a live session into section 7
     finally:
         if prev_secret is None:

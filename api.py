@@ -1279,7 +1279,7 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
                 "name":     data.get("name", ticker),
                 "sector":   cfg.get("sector"),
                 "price":    data.get("price"),
-                "currency": data.get("currency", "USD"),
+                "currency": data.get("currency"),  # null if unknown: never assume dollars
                 "pct_from_52w_high": data.get("pct_from_52w_high"),
                 "analyst_target":    data.get("analyst_target"),
                 "my_position":       add_book_context(data, book, {}).get("my_position"),
@@ -2976,7 +2976,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
             sh    = cfg.get("shares")
             avg   = cfg.get("avg_cost")
             if price is None or sh is None or avg is None:
-                rows.append({"ticker": t, "error": "no price"})
+                rows.append({"ticker": t, "error": "no price", "currency": None})
                 continue
 
             cost, mkt = sh * avg, sh * price
@@ -2993,7 +2993,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
             rows.append({
                 "ticker": t, "name": data.get("name", t), "sector": cfg.get("sector"),
                 "shares": sh, "avg_cost": avg, "price": price,
-                "currency": data.get("currency", "USD"), "buy_date": cfg.get("buy_date"),
+                "currency": data.get("currency"), "buy_date": cfg.get("buy_date"),
                 "cost_basis": round(cost, 2), "market_value": round(mkt, 2),
                 "pnl": round(mkt - cost, 2),
                 "pnl_pct": round(((mkt - cost) / cost) * 100, 2) if cost else None,
