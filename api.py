@@ -40,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Load .env before anything else
 try:
@@ -49,7 +50,7 @@ except ImportError:
     pass  # dotenv optional — fall back to real env vars
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 # ── Postgres backend seam ────────────────────────────────────────────────
@@ -79,10 +80,12 @@ if os.getenv("DATABASE_URL"):
     import store_postgres
     sys.modules["store"] = store_postgres
 
+import accounts
 import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
 from db_power import DatabaseUnavailable
+from tools import google_login
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
@@ -284,11 +287,14 @@ async def add_security_headers(request: Request, call_next):
         if not _check_rate_limit(_client_ip(request), bucket, limit, window):
             logger.warning("rate_limit: %s exceeded %d req/%ds on bucket '%s' (%s)",
                            _client_ip(request), limit, window, bucket, path)
-            response = JSONResponse(
-                status_code=429,
-                content={"error": "rate limit exceeded"},
-                headers={"Retry-After": str(window)},
-            )
+            if path.startswith("/auth/"):        # a page visit, not an API call
+                response = RedirectResponse("/?signin=busy", status_code=303)
+            else:
+                response = JSONResponse(
+                    status_code=429,
+                    content={"error": "rate limit exceeded"},
+                    headers={"Retry-After": str(window)},
+                )
         else:
             response = await call_next(request)
     else:
@@ -504,6 +510,8 @@ _PATH_BUDGETS: tuple[tuple[str, str, int, int], ...] = (
     # requires a session" rather than inventing a new one — this is exactly
     # that shape again.
     ("/api/model-court", "heavy",  10, 60),
+    # Two requests per sign-in, and the second makes a call to Google.
+    ("/auth/",          "signin", 30, 300),
 )
 _API_DEFAULT_BUDGET = ("default", 60, 60)
 
@@ -606,11 +614,15 @@ class AuthCtx:
     same way; require_session admits both the same way).
     """
 
-    __slots__ = ("tier", "guest_key_id", "role")
+    __slots__ = ("tier", "guest_key_id", "role", "user_id")
 
-    def __init__(self, tier: str, guest_key_id: int | None = None, role: str | None = None):
-        self.tier = tier                      # "owner" | "guest" — storage meaning, unchanged
+    def __init__(self, tier: str, guest_key_id: int | None = None, role: str | None = None,
+                 user_id: str | None = None):
+        # "owner" | "guest" are sessions.tier values; "user" is a customer
+        # signed in with Google, whose session lives in accounts.py's tables.
+        self.tier = tier
         self.guest_key_id = guest_key_id
+        self.user_id = user_id
         # role defaults from tier when not given, rather than to a fixed
         # constant, so every pre-existing AuthCtx("guest", some_id) call site
         # in this codebase and its test harnesses — written before role
@@ -618,7 +630,7 @@ class AuthCtx:
         # without needing to be found and updated one by one. A caller that
         # actually wants an HR context must say so explicitly; everything
         # else falls back to the tier's own natural role.
-        self.role = role if role is not None else ("guest" if tier == "guest" else "owner")
+        self.role = role if role is not None else tier
 
     @property
     def is_owner(self) -> bool:
@@ -631,6 +643,24 @@ class AuthCtx:
     @property
     def is_hr(self) -> bool:
         return self.tier == "guest" and self.role == "hr"
+
+    @property
+    def is_user(self) -> bool:
+        return self.tier == "user" and bool(self.user_id)
+
+
+def _book(ctx: AuthCtx) -> "accounts.OwnerBook | accounts.UserBook":
+    """The only way a route reaches holdings, watchlist, profile or saved runs.
+
+    A customer gets their own book, everyone holding one of the owner's keys
+    gets the owner's. verify_accounts.py fails if anything in this file goes to
+    the store for those directly.
+    """
+    if ctx.is_user:
+        return accounts.UserBook(ctx.user_id)
+    if ctx.tier not in ("owner", "guest"):
+        raise ValueError(f"no book for tier {ctx.tier!r}")
+    return accounts.OwnerBook(ctx.tier, ctx.guest_key_id)
 
 
 def _auth_ctx(request: Request, x_agent_key: str | None) -> AuthCtx | None:
@@ -649,7 +679,11 @@ def _auth_ctx(request: Request, x_agent_key: str | None) -> AuthCtx | None:
         return None
 
     token = request.cookies.get(SESSION_COOKIE)
-    if token:
+    if accounts.is_customer_token(token):
+        user = accounts.session_user(token)
+        if user:
+            return AuthCtx("user", user_id=user["id"])
+    elif token:
         info = store.session_info(token)
         if info:
             return AuthCtx(info["tier"], info["guest_key_id"], info.get("role", "guest"))
@@ -703,6 +737,8 @@ async def require_auth(
     it as a parameter additionally hands the handler the caller's identity.
 
     401 if neither credential is valid. 429 if the caller exceeds the limit.
+    403 for a customer: these stages spend the owner's provider credit, and a
+    customer's research runs on their own key through /api/byok/*.
     """
     from fastapi import HTTPException
 
@@ -715,6 +751,10 @@ async def require_auth(
 
     ctx = _auth_ctx(request, x_agent_key)
     if ctx is not None:
+        if ctx.is_user:
+            raise HTTPException(status_code=403, detail={
+                "error": "research on your account runs on your own AI key — add one to start",
+                "code": "own_key_required"})
         return ctx
 
     logger.warning("require_auth: rejected request from IP %s — no valid session or key", client_ip)
@@ -746,7 +786,8 @@ async def require_owner(
 
     client_ip = _client_ip(request)
     if ctx is not None:
-        logger.warning("require_owner: guest session refused a owner-only route (IP %s)", client_ip)
+        logger.warning("require_owner: %s session refused an owner-only route (IP %s)",
+                       ctx.role, client_ip)
         raise HTTPException(
             status_code=403,
             detail={"error": "this action belongs to the terminal's owner",
@@ -765,15 +806,10 @@ async def require_owner(
 async def require_session(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
-) -> None:
+) -> AuthCtx:
     """
-    FastAPI dependency guarding the user-data routes — positions, watchlist,
-    profile, portfolio, analytics.
-
-    These are free to serve but they read and write the operator's book:
-    share counts, cost basis, stop-loss levels and private thesis text. They
-    were previously open to any caller, which made the whole book readable and
-    writable by anyone who could reach the origin.
+    FastAPI dependency for anyone signed in: owner, guest, preview key or
+    customer. Returns who, so the route can ask _book() for the right book.
 
     Same credentials as require_auth. It differs in one way: a *valid*
     credential is not metered. require_auth's limiter is sized for paid
@@ -785,8 +821,9 @@ async def require_session(
     """
     from fastapi import HTTPException
 
-    if _credential_ok(request, x_agent_key):
-        return
+    ctx = _auth_ctx(request, x_agent_key)
+    if ctx is not None:
+        return ctx
 
     client_ip = _client_ip(request)
     if not _check_rate_limit(client_ip):
@@ -795,7 +832,18 @@ async def require_session(
         raise HTTPException(status_code=429, detail={"error": "rate limit exceeded"})
 
     logger.warning("require_session: rejected request from IP %s — no valid session or key", client_ip)
-    raise HTTPException(status_code=401, detail={"error": "unauthorized"})
+    raise HTTPException(status_code=401, detail=_unauthorized_detail(request))
+
+
+async def require_writer(ctx: AuthCtx = Depends(require_session)) -> AuthCtx:
+    """Someone allowed to edit the book _book() gives them: the owner theirs, a
+    customer theirs. A guest or the preview key only reads the owner's."""
+    from fastapi import HTTPException
+
+    if ctx.is_owner or ctx.is_user:
+        return ctx
+    raise HTTPException(status_code=403, detail={
+        "error": "this action belongs to the terminal's owner", "code": "guest_read_only"})
 
 
 _SECTOR_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -843,7 +891,7 @@ def _keyword_matches(words: set, keywords: set) -> bool:
     return False
 
 
-def _compute_geo_transmission() -> dict:
+def _compute_geo_transmission(ctx: AuthCtx) -> dict:
     """
     Merge the operator's hand-written GEO_TRANSMISSION with auto-generated
     entries from GEO_EVENT_LIBRARY, matched against the actual book.
@@ -863,9 +911,12 @@ def _compute_geo_transmission() -> dict:
     response, which also carries portfolio/watchlist/brent_levels that have
     nothing to do with the geo panel.
     """
-    book = {**store.watchlist(), **store.positions()}
+    mine = _book(ctx)
+    book = {**mine.watchlist(), **mine.positions()}
     has_book = bool(book)
-    out = dict(GEO_TRANSMISSION)
+    # The hand-written map names the operator's holdings, so a customer starts
+    # from the general library alone.
+    out = {} if ctx.is_user else dict(GEO_TRANSMISSION)
 
     for event, spec in GEO_EVENT_LIBRARY.items():
         if event in out:
@@ -950,27 +1001,28 @@ def api_meta():
 # text, which is the operator's own research and not something to hand to an
 # anonymous caller.
 
-@app.get("/api/info", dependencies=[Depends(require_session)])
-def api_info():
+@app.get("/api/info")
+def api_info(ctx: AuthCtx = Depends(require_session)):
     """API status, framework config, and available endpoints.
 
     `geo_transmission` and `brent_levels` are surfaced so the terminal can
     render the framework it is actually gated on, rather than restating it in
     the frontend where the two could drift apart.
     """
+    book = _book(ctx)
     return {
         "status": "online",
-        "portfolio": list(store.positions().keys()),
+        "portfolio": list(book.positions().keys()),
         "watchlist": {
             t: {"thesis": w.get("thesis"), "tranches": w.get("tranches"),
                 "brent_gated": w.get("brent_gated"), "exchange": w.get("exchange")}
-            for t, w in store.watchlist().items()
+            for t, w in book.watchlist().items()
         },
         "brent_levels": {
             k: {"range": list(v["range"]), "signal": v["signal"], "action": v["action"]}
             for k, v in BRENT_LEVELS.items()
         },
-        "geo_transmission": _compute_geo_transmission(),
+        "geo_transmission": _compute_geo_transmission(ctx),
         "endpoints": {
             "GET /api/research/{ticker}":           "Full research brief in one call (auth required)",
             "GET /api/research/{ticker}/report":    "Stage 1 — institutional brief (auth required)",
@@ -1140,19 +1192,19 @@ def api_demo(ticker: str):
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
-@app.get("/api/portfolio", dependencies=[Depends(require_session)])
-def api_portfolio():
+@app.get("/api/portfolio")
+def api_portfolio(ctx: AuthCtx = Depends(require_session)):
     """
-    Live snapshot of every holding in the store, in one call.
+    Live snapshot of every holding in the caller's book, in one call.
 
     The dashboard needs all six positions at once; six serial yfinance
     round-trips would take 10-20s, so they run in a thread pool. Each ticker
     is isolated — one dead feed degrades that row, not the whole response.
 
-    Session required — this returns the operator's own holdings and P&L.
+    Session required — this returns real holdings and P&L.
     """
     try:
-        book = store.positions()
+        book = _book(ctx).positions()
         tickers = list(book.keys())
 
         def _fetch(t: str) -> dict:
@@ -1242,8 +1294,9 @@ def api_history(ticker: str, period: str = "1y"):
 
 # ── Auth-gated JSON API ────────────────────────────────────────────────────
 
-@app.get("/api/research/{ticker}", dependencies=[Depends(require_owner)])
-def api_research(ticker: str, question: str = Query(default=None, max_length=_MAX_QUESTION_LEN)):
+@app.get("/api/research/{ticker}")
+def api_research(ticker: str, question: str = Query(default=None, max_length=_MAX_QUESTION_LEN),
+                 ctx: AuthCtx = Depends(require_owner)):
     """
     Full Perplexity sonar-pro research. Requires X-Agent-Key header.
     Returns structured JSON with report, bull case, bear case, and all metrics.
@@ -1253,11 +1306,10 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
         result = run_perplexity_research(ticker, question)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
-        # require_owner gates this whole route, so tier is always "owner" here
-        # — no ctx lookup needed. Best-effort: a history-save failure must
-        # never turn a successful research call into a 500 for the caller.
+        # Best-effort: a history-save failure must never turn a successful
+        # research call into a 500 for the caller.
         try:
-            store.save_research_run(ticker, "full", "owner", None, result)
+            _book(ctx).save_run(ticker, "full", result)
         except Exception as exc:  # noqa: BLE001
             logger.warning("api_research: history save failed (type=%s)", type(exc).__name__)
         return result
@@ -1547,7 +1599,7 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
         # Best-effort: a history-save failure must never turn a successful,
         # already-billed synthesis into an error response for the caller.
         try:
-            store.save_research_run(sym, "synthesis", ctx.tier, ctx.guest_key_id, result)
+            _book(ctx).save_run(sym, "synthesis", result)
         except Exception as exc:  # noqa: BLE001
             logger.warning("api_research_synthesis: history save failed (type=%s)", type(exc).__name__)
         return result
@@ -1559,46 +1611,39 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
-@app.get("/api/research/{ticker}/history", dependencies=[Depends(require_session)])
-def api_research_history(ticker: str, request: Request,
-                         x_agent_key: str = Header(default=None, alias="X-Agent-Key")):
+@app.get("/api/research/{ticker}/history")
+def api_research_history(ticker: str, ctx: AuthCtx = Depends(require_session)):
     """
-    Past research saved for this ticker, newest first — owner or guest only.
+    The caller's own saved research for this ticker, newest first.
 
     Anonymous visitor/BYOK research is never saved server-side (see the
     research_runs schema comment in store.py), so there is nothing for this
     route to serve for those tiers; the frontend keeps its own recall for
     them in localStorage instead.
 
-    Scoped strictly to the caller's own (tier, guest_key_id) — a guest sees
-    only their own history, never another guest's or the owner's, even by
-    guessing a ticker that happens to have saved rows.
+    A guest sees only runs made with their own key, a customer only their own,
+    even by guessing a ticker that happens to have saved rows.
     """
     sym, bad = _validated_ticker(ticker)
     if bad is not None:
         return bad
-    # require_session already gated this to owner-or-guest — ctx cannot
-    # actually be None here, but the check is kept explicit rather than
-    # assumed, matching require_owner/require_auth's own internal pattern.
-    ctx = _auth_ctx(request, x_agent_key)
-    if ctx is None:
-        return JSONResponse(status_code=401, detail=_unauthorized_detail(request))
-    runs = store.list_research_runs(sym, ctx.tier, ctx.guest_key_id)
-    return {"ticker": sym, "runs": runs}
+    return {"ticker": sym, "runs": _book(ctx).runs(sym)}
 
 
-# ── Anonymous, self-funded BYOK research ───────────────────────────────────
+# ── Self-funded research: anonymous visitors and signed-in customers ───────────────────────────────────
 # Placed after SynthesisBody (used by api_byok_synthesis below) rather than
 # alongside /api/demo — Python evaluates parameter type annotations at
 # def-time, not lazily, so this block must live after that class exists.
 
-def _byok_auth(x_provider: str | None, x_provider_key: str | None):
-    """Shared gate for every /api/byok/* route: feature flag, provider name,
-    key format. Returns (override_tuple, None) on success, or (None,
-    error_response) to return verbatim.
+def _byok_auth(request: Request, x_provider: str | None, x_provider_key: str | None):
+    """Shared gate for every /api/byok/* route: who may use it, provider name,
+    key format. Returns (override_tuple, book, None) on success, or (None,
+    None, error_response) to return verbatim. `book` is a signed-in customer's
+    own, and None for everyone else.
 
-    Off by default: refuses outright unless the operator has set
-    ALLOW_BYOK_VISITORS in .env. Every /api/byok/* route is anonymous-
+    A customer may always use these routes; it is how their research is paid
+    for. For anyone else they are off by default: refused outright unless the
+    operator has set ALLOW_BYOK_VISITORS in .env. Every /api/byok/* route is anonymous-
     reachable and spends the OPERATOR's yfinance quota and CPU on every call
     even though the AI spend is the visitor's own — an operator updating an
     existing deployment should not wake up with this newly reachable.
@@ -1607,8 +1652,16 @@ def _byok_auth(x_provider: str | None, x_provider_key: str | None):
     this — proven by a counting stub in scripts/verify_byok_visitor.py, not
     just asserted here.
     """
-    if not os.getenv("ALLOW_BYOK_VISITORS"):
-        return None, JSONResponse(status_code=403, content={
+    ctx = book = None
+    if accounts.is_customer_token(request.cookies.get(SESSION_COOKIE)):
+        ctx = _auth_ctx(request, None)
+        if ctx is None:
+            # Carrying on as a stranger would drop their holdings from the
+            # prompt and their verdict from their history, without a word.
+            return None, None, JSONResponse(status_code=401, content=_unauthorized_detail(request))
+        book = _book(ctx)
+    if ctx is None and not os.getenv("ALLOW_BYOK_VISITORS"):
+        return None, None, JSONResponse(status_code=403, content={
             "error": "self-funded research is not enabled on this instance"})
 
     # Membership in the one canonical map, not a hardcoded tuple re-typed
@@ -1617,19 +1670,24 @@ def _byok_auth(x_provider: str | None, x_provider_key: str | None):
     # PROVIDERS instead, keeps refusing it. Two constants, two scopes, no
     # copy that can silently drift from the other.
     if x_provider not in PROVIDER_KEY_NAMES:
-        return None, JSONResponse(status_code=400, content={
+        return None, None, JSONResponse(status_code=400, content={
             "error": f"X-Provider header must be one of: {', '.join(sorted(PROVIDER_KEY_NAMES))}"})
 
     ok, reason = soft_validate(x_provider_key or "")
     if not ok:
-        return None, JSONResponse(status_code=400, content={"error": reason})
+        return None, None, JSONResponse(status_code=400, content={"error": reason})
 
-    return (x_provider, x_provider_key), None
+    return (x_provider, x_provider_key), book, None
+
+
+def _holdings(book) -> tuple[dict, dict] | None:
+    """A customer's book in the shape the prompt builders take."""
+    return (book.positions(), book.watchlist()) if book is not None else None
 
 
 def _byok_module_response(ticker: str, module: str, question: str | None,
-                           override: tuple[str, str]):
-    """Mirrors _module_response()'s shape for the anonymous BYOK path: no
+                           override: tuple[str, str], book=None):
+    """Mirrors _module_response()'s shape for the self-funded path: no
     guest gate (there is no session to gate) and no refund bookkeeping
     (nothing was ever charged to any allowance — this caller has none).
 
@@ -1647,8 +1705,10 @@ def _byok_module_response(ticker: str, module: str, question: str | None,
     sym, bad = _validated_ticker(ticker)
     if bad is not None:
         return bad
+    holdings = _holdings(book)
     try:
-        result = run_research_module(ticker.upper(), module, question, override=override)
+        result = run_research_module(ticker.upper(), module, question,
+                                     override=override, book=holdings)
         if "error" in result:
             reason_text = _PROVIDER_REASON_TEXT.get(result.get("reason"), "provider call failed")
             return JSONResponse(status_code=502,
@@ -1661,6 +1721,7 @@ def _byok_module_response(ticker: str, module: str, question: str | None,
 
 @app.get("/api/byok/{ticker}")
 def api_byok_research(
+    request: Request,
     ticker: str,
     x_provider: str = Header(default=None, alias="X-Provider"),
     x_provider_key: str = Header(default=None, alias="X-Provider-Key"),
@@ -1686,7 +1747,7 @@ def api_byok_research(
     — and this is one of the routes in the whole app answering with a
     different, unrelated person's money on every single call.
     """
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
 
@@ -1710,59 +1771,64 @@ def api_byok_research(
 
 @app.get("/api/byok/{ticker}/report")
 def api_byok_report(
+    request: Request,
     ticker: str,
     question: str = Query(default=None, max_length=_MAX_QUESTION_LEN),
     x_provider: str = Header(default=None, alias="X-Provider"),
     x_provider_key: str = Header(default=None, alias="X-Provider-Key"),
 ):
     """Anonymous, self-funded — stage 1 of 5. See api_byok_research's docstring."""
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
-    return _byok_module_response(ticker, "report", question, override)
+    return _byok_module_response(ticker, "report", question, override, book)
 
 
 @app.get("/api/byok/{ticker}/context")
 def api_byok_context(
+    request: Request,
     ticker: str,
     x_provider: str = Header(default=None, alias="X-Provider"),
     x_provider_key: str = Header(default=None, alias="X-Provider-Key"),
 ):
     """Anonymous, self-funded — stage 2 of 5."""
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
-    return _byok_module_response(ticker, "context", None, override)
+    return _byok_module_response(ticker, "context", None, override, book)
 
 
 @app.get("/api/byok/{ticker}/policy")
 def api_byok_policy(
+    request: Request,
     ticker: str,
     x_provider: str = Header(default=None, alias="X-Provider"),
     x_provider_key: str = Header(default=None, alias="X-Provider-Key"),
 ):
     """Anonymous, self-funded — stage 3 of 5."""
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
-    return _byok_module_response(ticker, "policy", None, override)
+    return _byok_module_response(ticker, "policy", None, override, book)
 
 
 @app.get("/api/byok/{ticker}/patterns")
 def api_byok_patterns(
+    request: Request,
     ticker: str,
     x_provider: str = Header(default=None, alias="X-Provider"),
     x_provider_key: str = Header(default=None, alias="X-Provider-Key"),
 ):
     """Anonymous, self-funded — stage 4 of 5."""
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
-    return _byok_module_response(ticker, "patterns", None, override)
+    return _byok_module_response(ticker, "patterns", None, override, book)
 
 
 @app.post("/api/byok/{ticker}/synthesis")
 def api_byok_synthesis(
+    request: Request,
     ticker: str,
     body: SynthesisBody,
     x_provider: str = Header(default=None, alias="X-Provider"),
@@ -1778,7 +1844,7 @@ def api_byok_synthesis(
     caller's own: prompt injection could still misdirect the verdict, which is
     a correctness problem independent of who is paying.
     """
-    override, err = _byok_auth(x_provider, x_provider_key)
+    override, book, err = _byok_auth(request, x_provider, x_provider_key)
     if err is not None:
         return err
 
@@ -1791,8 +1857,9 @@ def api_byok_synthesis(
         for k, v in body.model_dump().items()
     }
 
+    holdings = _holdings(book)
     try:
-        result = run_synthesis(ticker.upper(), fenced, override=override)
+        result = run_synthesis(ticker.upper(), fenced, override=override, book=holdings)
         if "error" in result:
             # Same reasoning as _byok_module_response: this is the caller's
             # own key, so the specific reason (not run_synthesis's own
@@ -1800,6 +1867,13 @@ def api_byok_synthesis(
             reason_text = _PROVIDER_REASON_TEXT.get(result.get("reason"), "provider call failed")
             return JSONResponse(status_code=502,
                                  content={"error": reason_text, "code": "provider_unavailable"})
+        # A customer's verdict is theirs to keep. An anonymous one is never
+        # stored. Best-effort, as everywhere: the call is already paid for.
+        if book is not None:
+            try:
+                book.save_run(sym, "synthesis", result)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("api_byok_synthesis: history save failed (type=%s)", type(exc).__name__)
         return result
     except Exception as exc:  # noqa: BLE001 — type only, see api_byok_research's docstring
         logger.debug("api_byok_synthesis: error (type=%s)", type(exc).__name__)
@@ -1813,15 +1887,14 @@ def api_byok_synthesis(
 # beyond "any session" was requested for a later phase; this is the honest
 # interim boundary, not that boundary's finished version.
 
-@app.post("/api/model-court/{ticker}", dependencies=[Depends(require_session)])
+@app.post("/api/model-court/{ticker}")
 def api_model_court(
     ticker: str,
-    request: Request,
     question: str = Query(default=None, max_length=_MAX_QUESTION_LEN),
     provider_mode: str = Query(default="both"),
     x_perplexity_key: str = Header(default=None, alias="X-Perplexity-Key"),
     x_gemini_key: str = Header(default=None, alias="X-Gemini-Key"),
-    x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
+    ctx: AuthCtx = Depends(require_session),
 ):
     """
     Run Perplexity and/or Gemini on the same ticker, using the caller's own
@@ -1834,7 +1907,7 @@ def api_model_court(
     below is mode-aware for the same reason — it only demands the key(s)
     the selected mode actually needs.
 
-    Requires a session (owner, guest, or the HR preview key) — see the module
+    Requires a session (owner, guest, customer or the HR preview key) — see the module
     comment above for why that's the gate rather than anonymity. Neither the
     owner's nor a real guest's entitlements extend here: both keys are the
     caller's own, this never touches the guest dive budget, and neither key
@@ -1848,12 +1921,6 @@ def api_model_court(
     Named headers (X-Perplexity-Key / X-Gemini-Key) rather than the generic
     X-Provider/X-Provider-Key pair /api/byok/* uses — this route always
     needs exactly these two, never an arbitrary provider choice.
-
-    `request`/`x_agent_key` are declared here (not just on the
-    require_session dependency) so this function can call _auth_ctx() itself
-    and learn the caller's tier — needed to scope the saved history row to
-    the right owner/guest identity, and now also to decide the Gemini-key
-    fallback below.
 
     Owner-and-HR convenience: if the caller is the OWNER or the HR preview
     key and omits either header, fall back to that provider's
@@ -1869,7 +1936,7 @@ def api_model_court(
     Extending this fallback to the HR role is deliberate: an HR reviewer has
     no Perplexity or Gemini account of their own, so without it Model Court
     would be unreachable through the preview key even though the plan calls
-    for it to work. A real guest gets NO such fallback for either key and
+    for it to work. A real guest or a customer gets NO such fallback for either key and
     must always supply their own, unchanged. This is a deliberate, narrow
     exception to "both keys are always the caller's own": it saves the
     operator re-pasting keys they already own on every call, without ever
@@ -1884,8 +1951,7 @@ def api_model_court(
     if bad is not None:
         return bad
 
-    ctx = _auth_ctx(request, x_agent_key)
-    if ctx is not None and (ctx.is_owner or ctx.is_hr):
+    if ctx.is_owner or ctx.is_hr:
         if not x_perplexity_key and provider_mode in ("both", "perplexity"):
             x_perplexity_key = os.getenv("PERPLEXITY_API_KEY") or x_perplexity_key
         if not x_gemini_key and provider_mode in ("both", "gemini"):
@@ -1910,7 +1976,7 @@ def api_model_court(
     # refused caller never reaches a provider. Owner and real-guest callers
     # are unmetered here exactly as before — a real guest supplies (and
     # spends) their own keys, outside this project's own budget entirely.
-    if ctx is not None and ctx.is_hr:
+    if ctx.is_hr:
         outcome = store.consume_run_unit(ctx.guest_key_id, sym, "court", "court")
         gate = _hr_gate_response(ctx.guest_key_id, outcome, "Model Court")
         if gate is not None:
@@ -1921,16 +1987,12 @@ def api_model_court(
                                   provider_mode=provider_mode)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
-        # require_session already gated this to owner-or-guest — ctx cannot
-        # actually be None here, but the check is kept explicit rather than
-        # assumed. Best-effort: a history-save failure must never turn a
-        # completed (and possibly billed) comparison into an error response.
-        if ctx is not None:
-            try:
-                store.save_research_run(result.get("ticker", ticker.upper()), "model_court",
-                                        ctx.tier, ctx.guest_key_id, result)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("api_model_court: history save failed (type=%s)", type(exc).__name__)
+        # Best-effort: a history-save failure must never turn a completed (and
+        # possibly billed) comparison into an error response.
+        try:
+            _book(ctx).save_run(result.get("ticker", ticker.upper()), "model_court", result)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("api_model_court: history save failed (type=%s)", type(exc).__name__)
         return result
     except DatabaseUnavailable:
         raise  # asleep, not broken — the browser retries (see db_power.py)
@@ -2039,23 +2101,29 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
         payload = {"ok": True, "tier": "guest", "expires_at": expires.isoformat(),
                    "guest": store.guest_usage(gk["id"]), "hr": None}
 
+    _set_session_cookie(response, token, max_age, secure=_is_https(request))
+    return payload
+
+
+def _set_session_cookie(response: Response, token: str, max_age: int, secure: bool) -> None:
     response.set_cookie(
         key=SESSION_COOKIE,
         value=token,
         max_age=max_age,
         httponly=True,                       # JS cannot read it — that is the point
         samesite="strict",                   # not sent on cross-site requests
-        secure=_is_https(request),
+        secure=secure,
         path="/",
     )
-    return payload
 
 
 @app.delete("/api/session")
 def api_session_destroy(request: Request, response: Response):
     """Sign out — clears the server row and the cookie."""
     token = request.cookies.get(SESSION_COOKIE)
-    if token:
+    if accounts.is_customer_token(token):
+        accounts.destroy_session(token)
+    elif token:
         store.destroy_session(token)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return {"ok": True}
@@ -2069,7 +2137,9 @@ def api_session_status(request: Request):
     element from — the key chip, the cost modal's guest strip, the boot log —
     so GET and POST /api/session deliberately return the same shape:
 
-        {authenticated, tier: "owner"|"guest"|"hr"|null, guest: {...}|null, hr: {...}|null}
+        {authenticated, tier: "owner"|"guest"|"hr"|"user"|null,
+         guest: {...}|null, hr: {...}|null, user: {name, email}|null,
+         google: whether "Continue with Google" is set up here}
 
     `tier` here is the EFFECTIVE tier shown to the browser, not the storage
     value — an HR preview-key session is stored as tier='guest' (see
@@ -2082,17 +2152,121 @@ def api_session_status(request: Request):
     spent when most of it remains.
     """
     token = request.cookies.get(SESSION_COOKIE)
+    out = {"authenticated": False, "tier": None, "guest": None, "hr": None,
+           "user": None, "google": google_login.enabled()}
+    if accounts.is_customer_token(token):
+        user = accounts.session_user(token)
+        if user:
+            out.update(authenticated=True, tier="user",
+                       user={"name": user["name"], "email": user["email"]})
+        return out
     info = store.session_info(token) if token else None
     if not info:
-        return {"authenticated": False, "tier": None, "guest": None, "hr": None}
+        return out
     is_hr = info["tier"] == "guest" and info.get("role") == "hr"
     is_real_guest = info["tier"] == "guest" and not is_hr
-    return {
-        "authenticated": True,
-        "tier": "hr" if is_hr else info["tier"],
-        "guest": store.guest_usage(info["guest_key_id"]) if is_real_guest else None,
-        "hr": store.hr_usage(info["guest_key_id"]) if is_hr else None,
-    }
+    out.update(
+        authenticated=True,
+        tier="hr" if is_hr else info["tier"],
+        guest=store.guest_usage(info["guest_key_id"]) if is_real_guest else None,
+        hr=store.hr_usage(info["guest_key_id"]) if is_hr else None,
+    )
+    return out
+
+
+# ── Sign in with Google ───────────────────────────────────────────────────
+# Two pages the browser visits rather than calls, so neither may answer with
+# JSON: every ending is a redirect to /, and views.js explains ?signin=….
+
+_FLOW_COOKIE = "argus_signin"      # one sign-in in progress; see google_login.start()
+_FLOW_PATH = "/auth/google"
+
+
+def _accounts_open() -> bool:
+    """Exactly "1": a setting that lets strangers in must not be on by typo."""
+    return os.getenv("ACCOUNTS_OPEN") == "1"
+
+
+def _signin_ended(outcome: str) -> RedirectResponse:
+    response = RedirectResponse(f"/?signin={outcome}", status_code=303)
+    response.delete_cookie(_FLOW_COOKIE, path=_FLOW_PATH)
+    return response
+
+
+@app.get("/auth/google/start", include_in_schema=False)
+def auth_google_start(request: Request, moved: str = ""):
+    """Send the browser to Google."""
+    if not google_login.enabled():
+        return _signin_ended("unavailable")
+    base = google_login.base_url()
+    if not moved and request.headers.get("host") != urlsplit(base).netloc:
+        # The cookie set below has to be readable at the address Google returns
+        # to. `moved` stops a loop behind a proxy that rewrites Host.
+        return RedirectResponse(f"{base}/auth/google/start?moved=1", status_code=303)
+    try:
+        # A sleeping database is better met here than after the trip to Google,
+        # which would waste the one-time code.
+        with store.txn() as run:
+            run("SELECT 1")
+    except DatabaseUnavailable:
+        return _signin_ended("waking")
+
+    where, flow = google_login.start()
+    response = RedirectResponse(where, status_code=303)
+    # Lax, not Strict: Google's redirect back is a cross-site navigation.
+    response.set_cookie(_FLOW_COOKIE, flow, max_age=600, httponly=True, samesite="lax",
+                        secure=base.startswith("https://"), path=_FLOW_PATH)
+    return response
+
+
+@app.get("/auth/google/callback", include_in_schema=False)
+def auth_google_callback(request: Request, background_tasks: BackgroundTasks,
+                         code: str = "", state: str = "", error: str = ""):
+    """Google sends the browser back here."""
+    if error:
+        return _signin_ended("cancelled" if error == "access_denied" else "failed")
+    if not google_login.enabled():
+        return _signin_ended("unavailable")
+    try:
+        who = google_login.finish(code, state, request.cookies.get(_FLOW_COOKIE, ""))
+        outcome, user_id = accounts.admit(who.sub, who.email, who.name, open_to_all=_accounts_open())
+        if outcome == "pending":
+            filed, is_new = store.create_access_request(who.email, who.email.lower(), "", via="google")
+            if filed == "closed":
+                outcome = "closed"
+            elif is_new:
+                background_tasks.add_task(
+                    notify_telegram,
+                    f"ARGUS: {who.email} signed in with Google and is waiting for approval."
+                    "\n\nReply with this email to approve.")
+        if user_id is None:
+            return _signin_ended(outcome)
+        token, _expires = accounts.create_session(user_id)
+    except google_login.SignInError as exc:
+        logger.warning("google sign-in refused: %s", exc)
+        return _signin_ended("failed")
+    except DatabaseUnavailable:
+        return _signin_ended("waking")
+    except Exception as exc:  # noqa: BLE001 — the browser is on this page; show it a page
+        logger.error("google sign-in failed (type=%s)", type(exc).__name__)
+        return _signin_ended("failed")
+
+    response = RedirectResponse("/", status_code=303)
+    response.delete_cookie(_FLOW_COOKIE, path=_FLOW_PATH)
+    _set_session_cookie(response, token, accounts.SESSION_DAYS * 86400,
+                        secure=google_login.base_url().startswith("https://"))
+    return response
+
+
+@app.delete("/api/account")
+def api_account_delete(response: Response, ctx: AuthCtx = Depends(require_session)):
+    """Erase the signed-in customer's account and everything in it."""
+    if not ctx.is_user:
+        return JSONResponse(status_code=403, content={
+            "error": "only an account made with Google can be deleted here"})
+    accounts.delete_account(ctx.user_id)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"ok": True}
 
 
 # ── Free extras — public, yfinance only, no provider call ─────────────────
@@ -2194,12 +2368,17 @@ def api_access_request(body: AccessRequestBody, background_tasks: BackgroundTask
 _TELEGRAM_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
-def _mint_and_approve(req: dict) -> tuple[int, str, datetime]:
-    """Mint a guest key for a pending request and mark it approved.
+def _mint_and_approve(req: dict) -> tuple[int, str, datetime] | None:
+    """Mark a request approved, minting a guest key unless the person came
+    through Google. They sign in with that, and a guest key would let them read
+    the owner's book. None means no key.
 
     Shared by the admin web route and the Telegram approve-by-reply handler
     below so the two paths cannot drift into different behaviour.
     """
+    if req["via"] == "google":
+        store.decide_access_request(req["id"], "approved")
+        return None
     key_id, raw, expires = store.create_guest_key(label=req["email"])
     store.decide_access_request(req["id"], "approved")
     return key_id, raw, expires
@@ -2229,7 +2408,11 @@ def _handle_telegram_reply(text: str) -> None:
             notify_telegram(f"No pending request for {norm}.")
             return
         req = pending[0]
-        _, raw, expires = _mint_and_approve(req)
+        minted = _mint_and_approve(req)
+        if minted is None:
+            notify_telegram(f"Approved {req['email']}. They can sign in with Google now — let them know.")
+            return
+        _, raw, expires = minted
         notify_telegram(
             f"Approved {req['email']}.\nKey: {raw}\nExpires: {expires.isoformat()}\n"
             "Shown once, here — deliver it to them yourself."
@@ -2302,9 +2485,9 @@ def api_admin_approve(req_id: int):
         req = store.get_access_request(req_id)
         if req is None:
             return JSONResponse(status_code=404, content={"error": "no such request"})
-        key_id, raw, expires = _mint_and_approve(req)
+        key_id, raw, expires = _mint_and_approve(req) or (None, None, None)
         return {"ok": True, "guest_key": raw, "key_id": key_id,
-                "expires_at": expires.isoformat(),
+                "expires_at": expires.isoformat() if expires else None,
                 "request": store.get_access_request(req_id)}
     except DatabaseUnavailable:
         raise  # asleep, not broken — the browser retries (see db_power.py)
@@ -2340,6 +2523,30 @@ def api_admin_reopen(req_id: int):
     except Exception as exc:
         logger.debug("api_admin_reopen: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
+
+
+@app.get("/api/admin/accounts", dependencies=[Depends(require_owner)])
+def api_admin_accounts():
+    """People with an account. Never what is in it."""
+    return {"accounts": accounts.list_accounts(), "google": google_login.enabled(),
+            "open": _accounts_open()}
+
+
+@app.post("/api/admin/accounts/{user_id}/suspend", dependencies=[Depends(require_owner)])
+def api_admin_account_suspend(user_id: str):
+    """Sign someone out everywhere and keep them out. Their data stays."""
+    return _set_suspended(user_id, True)
+
+
+@app.post("/api/admin/accounts/{user_id}/restore", dependencies=[Depends(require_owner)])
+def api_admin_account_restore(user_id: str):
+    return _set_suspended(user_id, False)
+
+
+def _set_suspended(user_id: str, suspended: bool):
+    if not accounts.set_suspended(user_id, suspended):
+        return JSONResponse(status_code=404, content={"error": "no such account"})
+    return {"ok": True}
 
 
 @app.get("/api/admin/guest-keys", dependencies=[Depends(require_owner)])
@@ -2477,16 +2684,16 @@ class ProfileBody(BaseModel):
     sectors:    list[str] = Field(default_factory=list, max_length=12)
 
 
-@app.get("/api/profile", dependencies=[Depends(require_session)])
-def api_profile_get():
+@app.get("/api/profile")
+def api_profile_get(ctx: AuthCtx = Depends(require_session)):
     """Profile, or {profile: null} when onboarding has not run."""
-    return {"profile": store.profile()}
+    return {"profile": _book(ctx).profile()}
 
 
-@app.post("/api/profile", dependencies=[Depends(require_owner)])
-def api_profile_save(body: ProfileBody):
+@app.post("/api/profile")
+def api_profile_save(body: ProfileBody, ctx: AuthCtx = Depends(require_writer)):
     try:
-        return {"profile": store.save_profile(body.model_dump())}
+        return {"profile": _book(ctx).save_profile(body.model_dump())}
     except DatabaseUnavailable:
         raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001
@@ -2513,13 +2720,14 @@ class WatchBody(BaseModel):
     sector: str = Field(default="", max_length=80)
 
 
-@app.get("/api/positions", dependencies=[Depends(require_session)])
-def api_positions_list():
-    return {"positions": store.positions()}
+@app.get("/api/positions")
+def api_positions_list(ctx: AuthCtx = Depends(require_session)):
+    return {"positions": _book(ctx).positions()}
 
 
-@app.post("/api/positions", dependencies=[Depends(require_owner)])
-def api_positions_upsert(body: PositionBody):
+@app.post("/api/positions")
+def api_positions_upsert(body: PositionBody, ctx: AuthCtx = Depends(require_writer)):
+    book = _book(ctx)
     try:
         # exclude_unset so a partial update touches only the fields the caller
         # actually sent. Without it, every omitted field arrives as its default
@@ -2531,42 +2739,45 @@ def api_positions_upsert(body: PositionBody):
         # Reject a malformed date rather than storing a string XIRR cannot parse.
         if data.get("buy_date") and store.parse_buy_date(data["buy_date"]) is None:
             return JSONResponse(status_code=400, content={"error": "buy_date must be YYYY-MM-DD"})
-        ticker = store.upsert_position(data.pop("ticker"), data)
-        return {"ok": True, "ticker": ticker, "positions": store.positions()}
+        ticker = book.upsert_position(data.pop("ticker"), data)
+        return {"ok": True, "ticker": ticker, "positions": book.positions()}
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
 
-@app.delete("/api/positions/{ticker}", dependencies=[Depends(require_owner)])
-def api_positions_delete(ticker: str):
+@app.delete("/api/positions/{ticker}")
+def api_positions_delete(ticker: str, ctx: AuthCtx = Depends(require_writer)):
+    book = _book(ctx)
     try:
-        removed = store.delete_position(ticker)
+        removed = book.delete_position(ticker)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
-    return {"ok": removed, "positions": store.positions()}
+    return {"ok": removed, "positions": book.positions()}
 
 
-@app.get("/api/watchlist", dependencies=[Depends(require_session)])
-def api_watchlist_list():
-    return {"watchlist": store.watchlist()}
+@app.get("/api/watchlist")
+def api_watchlist_list(ctx: AuthCtx = Depends(require_session)):
+    return {"watchlist": _book(ctx).watchlist()}
 
 
-@app.post("/api/watchlist", dependencies=[Depends(require_owner)])
-def api_watchlist_add(body: WatchBody):
+@app.post("/api/watchlist")
+def api_watchlist_add(body: WatchBody, ctx: AuthCtx = Depends(require_writer)):
+    book = _book(ctx)
     try:
-        t = store.add_watch(body.ticker, body.note, body.sector)
+        t = book.add_watch(body.ticker, body.note, body.sector)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
-    return {"ok": True, "ticker": t, "watchlist": store.watchlist()}
+    return {"ok": True, "ticker": t, "watchlist": book.watchlist()}
 
 
-@app.delete("/api/watchlist/{ticker}", dependencies=[Depends(require_owner)])
-def api_watchlist_delete(ticker: str):
+@app.delete("/api/watchlist/{ticker}")
+def api_watchlist_delete(ticker: str, ctx: AuthCtx = Depends(require_writer)):
+    book = _book(ctx)
     try:
-        removed = store.delete_watch(ticker)
+        removed = book.delete_watch(ticker)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
-    return {"ok": removed, "watchlist": store.watchlist()}
+    return {"ok": removed, "watchlist": book.watchlist()}
 
 
 # ── AI provider key (owner only) ────────────────────────────────────────
@@ -2637,8 +2848,8 @@ def api_settings_provider_key(body: ProviderKeyBody):
 
 # ── Portfolio analytics (free) ─────────────────────────────────────────────
 
-@app.get("/api/portfolio/analytics", dependencies=[Depends(require_session)])
-def api_portfolio_analytics():
+@app.get("/api/portfolio/analytics")
+def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
     """
     Invested, market value, P&L and XIRR.
 
@@ -2647,7 +2858,7 @@ def api_portfolio_analytics():
     from undated buys would be fiction, so it returns null instead.
     """
     try:
-        book = store.positions()
+        book = _book(ctx).positions()
         tickers = list(book.keys())
         if not tickers:
             return {"positions": [], "totals": None, "xirr": None,
@@ -2740,17 +2951,17 @@ def api_portfolio_analytics():
 
 # ── Analyst outlook (paid + cached) ────────────────────────────────────────
 
-@app.get("/api/portfolio/outlook", dependencies=[Depends(require_session)])
-def api_outlook_get():
+@app.get("/api/portfolio/outlook")
+def api_outlook_get(ctx: AuthCtx = Depends(require_session)):
     """Cached outlook with its age, or null. Free — never triggers a call."""
-    return {"outlook": store.get_outlook()}
+    return {"outlook": _book(ctx).outlook()}
 
 
-@app.post("/api/portfolio/outlook", dependencies=[Depends(require_owner)])
-def api_outlook_run():
+@app.post("/api/portfolio/outlook")
+def api_outlook_run(ctx: AuthCtx = Depends(require_owner)):
     """PAID — one provider call covering every holding. Result is cached."""
     try:
-        book = store.positions()
+        book = _book(ctx).positions()
         if not book:
             return JSONResponse(status_code=400, content={"error": "no positions configured"})
         try:
@@ -2762,7 +2973,7 @@ def api_outlook_run():
         if "error" in result and "outlook" not in result:
             return result
         store.save_outlook(result)
-        return {"outlook": store.get_outlook()}
+        return {"outlook": _book(ctx).outlook()}
     except DatabaseUnavailable:
         raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:  # noqa: BLE001

@@ -531,8 +531,9 @@ def main():
     check("...with none of it used yet", body["guest"]["modules_used"], 0)
 
     s = rc.get("/api/session").json()
-    check("GET /api/session returns the same frozen contract keys, plus 'hr'",
-          sorted(s.keys()), ["authenticated", "guest", "hr", "tier"])
+    check("GET /api/session returns exactly the contract keys",
+          sorted(s.keys()), ["authenticated", "google", "guest", "hr", "tier", "user"])
+    check("...and a guest is not a customer", s["user"], None)
     check("...and a real guest's own 'hr' key is null",
           s["hr"], None)
     check("...and the guest block's keys are exactly the contract",

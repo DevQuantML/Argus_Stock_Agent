@@ -1,0 +1,599 @@
+#!/usr/bin/env python
+"""
+verify_accounts.py — customers sign in with Google and see only their own data.
+
+Spends nothing and contacts nobody: provider keys and Telegram are blanked,
+Google's token endpoint is replaced by a fake, and price data by a stub.
+
+The part that matters most is the sweep in section 5. It plants a marked
+holding in the owner's book and in each customer's, then calls EVERY route the
+app has as each of them and looks for a marker that crossed over. Routes are
+read from the app itself, so one added later is swept without editing this
+file.
+
+Runs on SQLite by default, and on Postgres when DATABASE_URL is set (CI runs
+both). Point DATABASE_URL at a scratch database: this empties its tables.
+
+Run:  python scripts/verify_accounts.py
+Exit: 0 all passed, 1 any failed
+"""
+import base64
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# Set before any project import, and to "" rather than removed: api.py's
+# load_dotenv() refills a missing name from .env but leaves a present one alone.
+for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
+              "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALLOW_BYOK_VISITORS",
+              "ACCOUNTS_OPEN", "DB_AUTOSLEEP"):
+    os.environ[_name] = ""
+os.environ["ARGUS_DB"] = str(Path(tempfile.mkdtemp(prefix="argus-accounts-")) / "a.db")
+os.environ["TRUST_PROXY"] = "0"
+os.environ["AGENT_SECRET"] = "harness-only-secret"
+os.environ["GOOGLE_CLIENT_ID"] = "harness-client"
+os.environ["GOOGLE_CLIENT_SECRET"] = "harness-google-secret"
+os.environ["PUBLIC_BASE_URL"] = "http://testserver"
+os.environ.setdefault("DATABASE_URL", "")
+
+PASS, FAIL = [], []
+
+
+def check(name, got, want=True):
+    (PASS if got == want else FAIL).append((name, got, want))
+
+
+def section(title):
+    print(title)
+
+
+def main():
+    import api                      # noqa: F401 — picks the database backend
+    import accounts
+    import store
+
+    postgres = bool(os.environ["DATABASE_URL"])
+    with store.txn() as run:
+        for table in ("users", "access_requests", "sessions", "guest_keys",
+                      "positions", "watchlist", "profile", "outlook", "research_runs"):
+            run(f"DELETE FROM {table}")
+    print(f"database: {'Postgres' if postgres else 'SQLite'}")
+
+    storage(accounts, store)
+    google(api, accounts, store)
+    separation(api, accounts, store)
+    account_routes(api, accounts, store)
+
+
+def approve(store, email):
+    store.create_access_request(email, email.lower(), "")
+    row = next(r for r in store.list_access_requests() if r["email_norm"] == email.lower())
+    store.decide_access_request(row["id"], "approved")
+
+
+def storage(accounts, store):
+    section("1. storage — who is admitted")
+    check("an unknown person is held for approval",
+          accounts.admit("sub-ann", "Ann@Example.com", "Ann"), ("pending", None))
+    approve(store, "ann@example.com")
+    outcome, ann = accounts.admit("sub-ann", "Ann@Example.com", "Ann")
+    check("an approved email is admitted, whatever its letter case", outcome, "ok")
+    check("signing in again returns the same account",
+          accounts.admit("sub-ann", "ann@example.com", "Ann"), ("ok", ann))
+    check("a changed email keeps the same account",
+          accounts.admit("sub-ann", "ann@new.example", "Ann"), ("ok", ann))
+    _, ann2 = accounts.admit("sub-ann-2", "ann@example.com", "Ann")
+    check("the same email on a new Google account is a separate account",
+          ann2 not in (None, ann))
+
+    store.create_access_request("dee@example.com", "dee@example.com", "")
+    dee = next(r for r in store.list_access_requests() if r["email_norm"] == "dee@example.com")
+    store.decide_access_request(dee["id"], "denied")
+    check("a denied person reads as pending",
+          accounts.admit("sub-dee", "dee@example.com", "Dee"), ("pending", None))
+    check("open sign-up still refuses a denied person",
+          accounts.admit("sub-dee", "dee@example.com", "Dee", open_to_all=True)[0], "pending")
+    check("open sign-up admits someone new",
+          accounts.admit("sub-new", "new@example.com", "New", open_to_all=True)[0], "ok")
+
+    store.create_access_request("gus@example.com", "gus@example.com", "hello", via="form")
+    store.create_access_request("gus@example.com", "gus@example.com", "", via="google")
+    gus = next(r for r in store.list_access_requests() if r["email_norm"] == "gus@example.com")
+    check("a Google sign-in marks the pending request and keeps its note",
+          (gus["via"], gus["note"]), ("google", "hello"))
+    store.create_access_request("gus@example.com", "gus@example.com", "again", via="form")
+    gus = store.get_access_request(gus["id"])
+    check("a later form post cannot unmark it", gus["via"], "google")
+
+    section("2. storage — separate books")
+    approve(store, "bob@example.com")
+    _, bob = accounts.admit("sub-bob", "bob@example.com", "Bob")
+    store.upsert_position("OWNX", {"shares": 1, "avg_cost": 1.0, "thesis": "owner-secret"})
+    store.add_watch("OWNW", "owner-note")
+    a, b, own = accounts.UserBook(ann), accounts.UserBook(bob), accounts.OwnerBook("owner", None)
+    a.upsert_position("AAPL", {"shares": 3, "avg_cost": 10.0, "thesis": "ann-secret"})
+    a.add_watch("MSFT", "ann-note", "Software")
+    a.save_profile({"name": "Ann", "risk": "aggressive", "experience": "<b>"})
+    a.save_run("AAPL", "synthesis", {"synthesis": "ann-run"})
+
+    check("a customer starts empty", (b.positions(), b.watchlist(), b.profile(), b.runs("AAPL")),
+          ({}, {}, None, []))
+    check("a customer's book has the owner's shape",
+          (sorted(a.positions()["AAPL"]), sorted(a.watchlist()["MSFT"])),
+          (sorted(own.positions()["OWNX"]), sorted(own.watchlist()["OWNW"])))
+    a.upsert_position("AAPL", {"buy_date": "2026-01-02"})
+    check("a partial edit keeps the other fields", a.positions()["AAPL"]["shares"], 3)
+    check("profile values are limited to known ones",
+          (a.profile()["experience"], a.profile()["risk"]), ("intermediate", "aggressive"))
+    a.add_watch("MSFT", "changed")
+    check("re-adding a watch keeps its sector", a.watchlist()["MSFT"]["sector"], "Software")
+    check("the owner's book does not contain a customer's",
+          "AAPL" in own.positions(), False)
+    check("one customer cannot remove another's holding", b.delete_position("AAPL"), False)
+    check("...and it is still there", "AAPL" in a.positions())
+    check("a customer has no outlook", a.outlook(), None)
+    check("saved runs come back to their owner", a.runs("AAPL")[0]["payload"], {"synthesis": "ann-run"})
+    for n in range(accounts.RUNS_PER_TICKER + 3):
+        a.save_run("AAPL", "synthesis", {"n": n})
+    check("runs per ticker are capped, newest kept",
+          (len(a.runs("AAPL")), a.runs("AAPL")[0]["payload"]["n"]),
+          (accounts.RUNS_PER_TICKER, accounts.RUNS_PER_TICKER + 2))
+
+    def refused(fn, *args):
+        try:
+            fn(*args)
+        except ValueError:
+            return True
+        return False
+
+    check("an invalid ticker is refused", refused(b.upsert_position, "../x", {}))
+    for n in range(accounts.MAX_POSITIONS):
+        b.upsert_position(f"T{n}", {"shares": 1})
+    check("the holdings limit applies", refused(b.upsert_position, "EXTRA", {}))
+    check("...but an existing holding can still be edited", b.upsert_position("T1", {"shares": 2}), "T1")
+    for n in range(accounts.MAX_WATCH):
+        b.add_watch(f"W{n}")
+    check("the watchlist limit applies", refused(b.add_watch, "EXTRA"))
+
+    section("3. storage — sessions, suspension, deletion")
+    token, _ = accounts.create_session(ann)
+    check("a customer token is recognisable", accounts.is_customer_token(token))
+    owner_token, _ = store.create_session("owner")
+    check("an owner token is not", accounts.is_customer_token(owner_token), False)
+    check("a session resolves to its customer", accounts.session_user(token)["id"], ann)
+    check("a made-up token resolves to nobody", accounts.session_user("u.nope"), None)
+    with store.txn() as run:
+        rows, _ = run("SELECT token_hash FROM user_sessions")
+    check("only a hash of the token is stored", any(token in r["token_hash"] for r in rows), False)
+
+    accounts.set_suspended(ann, True)
+    check("suspending ends live sessions", accounts.session_user(token), None)
+    late, _ = accounts.create_session(ann)
+    check("...including one opened as the suspension landed", accounts.session_user(late), None)
+    check("a suspended customer cannot sign in",
+          accounts.admit("sub-ann", "ann@example.com", "Ann"), ("suspended", None))
+    check("...nor with another Google account on that email",
+          accounts.admit("sub-ann-3", "ann@example.com", "Ann"), ("suspended", None))
+    accounts.set_suspended(ann, False)
+    check("restoring lets them back in",
+          accounts.admit("sub-ann", "ann@new.example", "Ann"), ("ok", ann))
+
+    token, _ = accounts.create_session(ann)
+    with store.txn() as run:
+        run("UPDATE user_sessions SET expires_at = '2020-01-01T00:00:00+00:00' WHERE user_id = ?", (ann,))
+    check("an expired session is refused", accounts.session_user(token), None)
+
+    listed = accounts.list_accounts()
+    check("the account list shows people, not holdings", sorted(listed[0]),
+          ["created_at", "email", "id", "last_login_at", "name", "suspended"])
+
+    # Every table that names a user, read from the schema so a new one counts.
+    tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \((?:(?!CREATE TABLE).)*?user_id",
+                        accounts.SCHEMA, re.S)
+    check("the deletion check covers every customer table", len(tables) >= 5)
+    token, _ = accounts.create_session(ann)
+    accounts.delete_account(ann)
+    left = {}
+    with store.txn() as run:
+        for table in tables:
+            left[table] = run(f"SELECT COUNT(*) AS n FROM {table} WHERE user_id = ?", (ann,))[0][0]["n"]
+        left["users"] = run("SELECT COUNT(*) AS n FROM users WHERE id = ?", (ann,))[0][0]["n"]
+        left["requests"] = run("SELECT COUNT(*) AS n FROM access_requests WHERE email_norm IN (?,?)",
+                               ("ann@example.com", "ann@new.example"))[0][0]["n"]
+    check("deleting an account leaves nothing behind", set(left.values()), {0})
+    check("...and ends its session", accounts.session_user(token), None)
+    check("another customer is untouched", len(b.positions()), accounts.MAX_POSITIONS)
+    check("a deleted person needs approval again",
+          accounts.admit("sub-ann", "ann@example.com", "Ann"), ("pending", None))
+
+    section("4. storage — a database from before accounts is upgraded")
+    with store.txn() as run:
+        for table in [*tables, "users"]:
+            run(f"DROP TABLE {table}")
+        run("ALTER TABLE access_requests DROP COLUMN via")
+    store._conn.close()
+    store._conn = None
+    check("the new tables appear", accounts.list_accounts(), [])
+    check("old requests count as form requests",
+          {r["via"] for r in store.list_access_requests()}, {"form"})
+
+
+class FakeGoogle:
+    """Answers the token exchange. `claims` overrides what the token says."""
+
+    def __init__(self):
+        self.claims, self.sent, self.error = {}, [], None
+
+    def __call__(self, request, timeout=None):
+        import io
+        import urllib.error
+        self.sent.append(parse_qs(request.data.decode()))
+        if self.error:
+            raise urllib.error.HTTPError(request.full_url, 400, "bad", {},
+                                         io.BytesIO(json.dumps({"error": self.error}).encode()))
+        payload = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).rstrip(b"=").decode()
+        return io.BytesIO(json.dumps({"id_token": f"h.{payload}.s"}).encode())
+
+
+def sign_in(client, fake, sub, email, name="Person", state=None, **claims):
+    """Drive the whole journey; returns the callback's response."""
+    import api
+    api._rate_limit_store.clear()       # the limit has its own check
+    start = client.get("/auth/google/start", follow_redirects=False)
+    query = {k: v[0] for k, v in parse_qs(urlsplit(start.headers["location"]).query).items()}
+    fake.claims = {"iss": "https://accounts.google.com", "aud": "harness-client", "sub": sub,
+                   "email": email, "email_verified": True, "name": name,
+                   "nonce": query["nonce"], "exp": time.time() + 600, **claims}
+    return client.get("/auth/google/callback", follow_redirects=False,
+                      params={"code": "one-time-code", "state": state or query["state"]})
+
+
+def google(api, accounts, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("5. signing in with Google")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    api._rate_limit_store.clear()
+    client = TestClient(api.app)
+
+    logs = []
+
+    class Capture(api.logging.Handler):
+        def emit(self, record):
+            logs.append(record.getMessage())
+
+    handler = Capture()
+    api.logging.getLogger().addHandler(handler)
+    api.logging.getLogger().setLevel(api.logging.DEBUG)
+
+    check("the page is told Google sign-in is available", client.get("/api/session").json()["google"])
+    start = client.get("/auth/google/start", follow_redirects=False)
+    where = urlsplit(start.headers["location"])
+    query = parse_qs(where.query)
+    check("the button leads to Google", (start.status_code, where.hostname), (303, "accounts.google.com"))
+    check("only identity is asked for", query["scope"], ["openid email profile"])
+    check("Google is told to return here", query["redirect_uri"], ["http://testserver/auth/google/callback"])
+    cookie = start.headers["set-cookie"].lower()
+    check("the in-progress cookie is hidden from scripts", "httponly" in cookie and "samesite=lax" in cookie)
+
+    r = sign_in(client, fake, "g-ann", "ann@example.com", "Ann")
+    # ann@example.com was erased with her account in section 3.
+    check("someone not approved yet is told so", (r.status_code, r.headers["location"]), (303, "/?signin=pending"))
+    check("...and gets no session", client.get("/api/session").json()["authenticated"], False)
+    row = next(x for x in store.list_access_requests() if x["email_norm"] == "ann@example.com")
+    check("...and the owner has a request to decide", (row["status"], row["via"]), ("pending", "google"))
+    check("the exchange proves this browser started it", bool(fake.sent[-1]["code_verifier"][0]))
+
+    approve(store, "ann@example.com")
+    r = sign_in(client, fake, "g-ann", "ann@example.com", "Ann")
+    check("an approved person lands on the site", (r.status_code, r.headers["location"]), (303, "/"))
+    cookie = next(c for c in r.headers.get_list("set-cookie") if c.startswith("argus_session="))
+    check("the session cookie is hidden from scripts and other sites",
+          "httponly" in cookie.lower() and "samesite=strict" in cookie.lower())
+    me = client.get("/api/session").json()
+    check("the page learns who signed in",
+          (me["tier"], me["user"], me["guest"], me["hr"]),
+          ("user", {"name": "Ann", "email": "ann@example.com"}, None, None))
+
+    for label, change in {
+        "a forged state": {"state": "x" * 43},
+        "a token for another app": {"aud": "someone-else"},
+        "a token from another issuer": {"iss": "https://evil.example"},
+        "an expired token": {"exp": time.time() - 600},
+        "a token with no expiry": {"exp": None},
+        "a replayed token": {"nonce": "old"},
+        "an unverified email": {"email_verified": False},
+        "a token without an id": {"sub": ""},
+    }.items():
+        fresh = TestClient(api.app)
+        r = sign_in(fresh, fake, **{"sub": "g-ann", "email": "ann@example.com", **change})
+        check(f"{label} is refused",
+              (r.headers["location"], fresh.get("/api/session").json()["authenticated"]),
+              ("/?signin=failed", False))
+
+    fresh = TestClient(api.app)
+    r = fresh.get("/auth/google/callback", params={"code": "c", "state": "s"}, follow_redirects=False)
+    check("a callback nobody started is refused", r.headers["location"], "/?signin=failed")
+    fresh.get("/auth/google/start", follow_redirects=False)
+    r = fresh.get("/auth/google/callback", params={"error": "access_denied"}, follow_redirects=False)
+    check("cancelling at Google returns politely", r.headers["location"], "/?signin=cancelled")
+    fake.error = "invalid_client"
+    r = sign_in(fresh, fake, "g-ann", "ann@example.com")
+    check("a refused exchange is reported as failed", r.headers["location"], "/?signin=failed")
+    check("...and the log names Google's reason", any("invalid_client" in m for m in logs))
+    fake.error = None
+
+    bob = TestClient(api.app)
+    approve(store, "bob@example.com")
+    sign_in(bob, fake, "g-bob", "bob@example.com", "Bob")
+    bob_id = next(a["id"] for a in accounts.list_accounts() if a["email"] == "bob@example.com")
+    accounts.set_suspended(bob_id, True)
+    check("suspension signs a customer out at once", bob.get("/api/session").json()["authenticated"], False)
+    check("...and signing in again says so",
+          sign_in(bob, fake, "g-bob", "bob@example.com").headers["location"], "/?signin=suspended")
+    accounts.set_suspended(bob_id, False)
+
+    os.environ["ACCOUNTS_OPEN"] = "1"
+    r = sign_in(TestClient(api.app), fake, "g-walkin", "walkin@example.com")
+    check("open sign-up admits anyone with a Google account", r.headers["location"], "/")
+    os.environ["ACCOUNTS_OPEN"] = ""
+
+    r = client.get("/auth/google/start", headers={"host": "other.example"}, follow_redirects=False)
+    check("a second address hands over to the registered one",
+          r.headers["location"], "http://testserver/auth/google/start?moved=1")
+
+    def asleep():
+        raise api.DatabaseUnavailable()
+    real_txn, store.txn = store.txn, asleep
+    r = client.get("/auth/google/start", follow_redirects=False)
+    check("a sleeping database is explained, not shown as an error", r.headers["location"], "/?signin=waking")
+    store.txn = real_txn
+
+    os.environ["GOOGLE_CLIENT_SECRET"] = ""
+    check("without Google's credential the button is not offered",
+          client.get("/api/session").json()["google"], False)
+    check("...and the address leads nowhere",
+          client.get("/auth/google/start", follow_redirects=False).headers["location"], "/?signin=unavailable")
+    os.environ["GOOGLE_CLIENT_SECRET"] = "harness-google-secret"
+    for bad in ("", "http://example.com", "https://example.com/path", "example.com"):
+        os.environ["PUBLIC_BASE_URL"] = bad
+        check(f"PUBLIC_BASE_URL={bad!r} is not accepted", google_login.enabled(), False)
+    os.environ["PUBLIC_BASE_URL"] = "http://testserver"
+
+    check("sign-in is metered", api._budget_for("/auth/google/start") is not None)
+    api._rate_limit_store.clear()
+    codes = [client.get("/auth/google/start", follow_redirects=False).headers["location"] for _ in range(40)]
+    check("too many tries are explained, not shown as an error", codes[-1], "/?signin=busy")
+    api._rate_limit_store.clear()
+
+    api.logging.getLogger().removeHandler(handler)
+    api.logging.getLogger().setLevel(api.logging.WARNING)
+    text = "\n".join(m for m in logs if "HTTP Request" not in m)     # httpx logs this test's own URLs
+    check("no secret, code, token or email reaches the log",
+          [w for w in ("harness-google-secret", "one-time-code", "h.eyJ", "ann@example.com") if w in text], [])
+
+
+# Everyone holds SWEEP with their own marked note, so a mix-up shows as someone
+# else's marker. The Q tickers are never requested, so seeing one means a list
+# of holdings leaked.
+MARKS = {"owner": ("OWNERSECRET", "OWNQ"), "ann": ("ANNSECRET", "ANNQ"), "bob": ("BOBSECRET", "BOBQ")}
+
+
+def fill(book, who):
+    mark, held = MARKS[who]
+    for ticker in ("SWEEP", held):
+        book.upsert_position(ticker, {"shares": 2, "avg_cost": 5.0, "buy_date": "2025-01-02",
+                                      "stop_loss": 1.0, "trim_at": 9.0, "thesis": mark, "sector": "Software"})
+    book.add_watch(held + "W", mark, "Software")
+    book.save_profile({"name": mark})
+    book.save_run("SWEEP", "synthesis", {"synthesis": mark})
+
+
+def snapshot(book):
+    return (book.positions(), book.watchlist(), book.profile(), book.runs("SWEEP"), book.outlook())
+
+
+def separation(api, accounts, store):
+    from fastapi.testclient import TestClient
+    import tools.perplexity_research as pr
+    section("6. every route, as every caller")
+
+    source = (ROOT / "api.py").read_text(encoding="utf-8")
+    check("api.py reaches holdings only through _book()",
+          re.findall(r"store\.(?:positions|upsert_position|delete_position|watchlist|add_watch|delete_watch"
+                     r"|profile|save_profile|get_outlook|save_research_run|list_research_runs)\(", source), [])
+
+    fake = FakeGoogle()
+    from tools import google_login
+    google_login.urllib.request.urlopen = fake
+    ids = {}
+    clients = {"visitor": TestClient(api.app), "owner": TestClient(api.app), "guest": TestClient(api.app)}
+    for who in ("ann", "bob"):
+        clients[who] = TestClient(api.app)
+        sign_in(clients[who], fake, f"g-{who}", f"{who}@example.com", who.title())
+        ids[who] = next(a["id"] for a in accounts.list_accounts() if a["email"] == f"{who}@example.com")
+    clients["owner"].post("/api/session", json={"key": "harness-only-secret"})
+    _, raw, _ = store.create_guest_key("harness")
+    clients["guest"].post("/api/session", json={"key": raw})
+
+    books = {"owner": accounts.OwnerBook("owner", None),
+             "ann": accounts.UserBook(ids["ann"]), "bob": accounts.UserBook(ids["bob"])}
+    for who, book in books.items():
+        fill(book, who)
+    store.save_outlook({"outlook": MARKS["owner"][0]})
+    api.GEO_TRANSMISSION["harness_event"] = [MARKS["owner"][0]]
+
+    # No network: prices, news and the AI provider are all stand-ins.
+    def price(ticker):
+        return {"ticker": ticker, "name": ticker, "price": 10.0, "currency": "USD"}
+    calm = {"brent_price": 70.0, "signal": "calm", "gate_open": True}
+    for module in (api, pr):
+        module.get_price_and_fundamentals = price
+        module.get_brent_signal = lambda: calm
+    api.get_brent_price = lambda: 70.0
+    pr.get_quant_metrics = lambda t: {"ticker": t, "metric_status": {}}
+    api.get_price_history = lambda t, p: {"ticker": t, "points": []}
+    api.get_news = lambda t: {"ticker": t, "items": []}
+    api.get_next_earnings = lambda t: {"ticker": t, "next_earnings": None}
+    pr._local_cache.clear()
+    sent = []
+
+    def provider(prompt, *args, client=None, **kwargs):
+        sent.append((prompt, getattr(client, "api_key", None)))
+        return "stand-in reply"
+    pr._call = provider
+    api._check_rate_limit = lambda *a, **k: True
+
+    own_key = "gsk_" + "c" * 40
+    headers = {"X-Provider": "groq", "X-Provider-Key": own_key,
+               "X-Perplexity-Key": "pplx-" + "c" * 40, "X-Gemini-Key": "AIza" + "c" * 35}
+    server_key = "pplx-" + "s" * 40
+    os.environ["PERPLEXITY_API_KEY"] = server_key
+    body = {"ticker": "NEWT", "shares": 1, "note": "n", "sector": "Software", "name": "n",
+            "email": "x@example.com", "provider": "none", "report": "r", "context": "c"}
+
+    # Tested on their own below: these end the session or the account.
+    skip = {("DELETE", "/api/session"), ("POST", "/api/session"), ("DELETE", "/api/account")}
+    order = {"GET": 0, "POST": 1, "DELETE": 2}
+    routes = sorted(((m, r.path) for r in api.app.routes for m in (getattr(r, "methods", None) or ())
+                     if m in order and r.path.startswith(("/api/", "/health", "/internal"))
+                     and (m, r.path) not in skip), key=lambda x: (order[x[0]], x[1]))
+    check("the sweep found the app's routes", len(routes) > 40)
+
+    statuses = {}
+    for who in ("ann", "bob", "visitor", "guest", "owner"):
+        mine = MARKS.get("owner" if who == "guest" else who, ())
+        foreign = [m for marks in MARKS.values() for m in marks if m not in mine]
+        before = {k: snapshot(b) for k, b in books.items() if k != who}
+        requests_before = [(r["id"], r["status"]) for r in store.list_access_requests()]
+        accounts_before = accounts.list_accounts()
+        leaks, errors = [], []
+        sent.clear()
+        for method, path in routes:
+            if who == "owner" and "/admin/" in path and method != "GET":
+                continue                       # would really approve and revoke things
+            url = (path.replace("{ticker}", "SWEEP").replace("{user_id}", ids["bob" if who == "ann" else "ann"]))
+            url = re.sub(r"\{\w+_id\}", "1", url)
+            mark = len(sent)
+            r = clients[who].request(method, url, headers=headers,
+                                     json=body if method == "POST" else None)
+            statuses[who, method, path] = r.status_code
+            if r.status_code >= 500 and not path.startswith("/internal"):
+                errors.append((method, path, r.status_code))
+            seen = r.text + " ".join(p for p, _ in sent[mark:])
+            leaks += [(method, path, m) for m in foreign if m in seen]
+        check(f"{who}: no reply or prompt carries anyone else's data", leaks, [])
+        check(f"{who}: nothing breaks", errors, [])
+        if who != "owner":
+            check(f"{who}: nobody else's data changed",
+                  {k: snapshot(b) for k, b in books.items() if k != who} == before)
+        if who in ("ann", "bob", "visitor", "guest"):
+            check(f"{who}: no request or account changed",
+                  ([(r["id"], r["status"]) for r in store.list_access_requests()][-len(requests_before):],
+                   accounts.list_accounts()), (requests_before, accounts_before))
+        if who in ("ann", "bob"):
+            check(f"{who}: the owner's AI key is never spent",
+                  [k for _, k in sent if k == server_key or not k], [])
+            check(f"{who}: their own holdings reach their own research",
+                  any(MARKS[who][0] in p for p, _ in sent))
+        books["owner"].upsert_position("SWEEP", {"thesis": MARKS["owner"][0]})
+    os.environ["PERPLEXITY_API_KEY"] = ""
+
+    refused = {(m, p) for (w, m, p), code in statuses.items() if w == "ann" and code == 403}
+    owner_only = {(m, p) for m, p in routes if "/admin/" in p or p == "/api/settings/provider-key"
+                  or (p.startswith("/api/research/") and not p.endswith("/history"))
+                  or (m, p) == ("POST", "/api/portfolio/outlook")}
+    check("customers are refused exactly the owner's routes", refused ^ owner_only, set())
+
+
+def account_routes(api, accounts, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("7. a customer's own account")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    ann, bob, owner = (TestClient(api.app) for _ in range(3))
+    approve(store, "carl@example.com")
+    sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+    sign_in(bob, fake, "g-bob", "bob@example.com", "Bob")
+    owner.post("/api/session", json={"key": "harness-only-secret"})
+
+    r = ann.post("/api/positions", json={"ticker": "aapl", "shares": 2, "avg_cost": 100})
+    check("a customer can add a holding", (r.status_code, list(r.json()["positions"])), (200, ["AAPL"]))
+    check("...and see it priced", ann.get("/api/portfolio").json()["positions"][0]["my_position"]["shares"], 2)
+    check("...and in the totals", ann.get("/api/portfolio/analytics").json()["totals"]["invested"], 200)
+    check("a full portfolio is a clear refusal",
+          [ann.post("/api/positions", json={"ticker": f"A{n}"}) for n in range(51)][-1].json(),
+          {"error": "your portfolio is full (50 tickers) — remove one first"})
+
+    key = {"X-Provider": "groq", "X-Provider-Key": "gsk_" + "c" * 40}
+    visitor = TestClient(api.app)
+    check("own-key research is off for strangers here",
+          visitor.get("/api/byok/AAPL/report", headers=key).status_code, 403)
+    check("...and on for a customer", ann.get("/api/byok/AAPL/report", headers=key).status_code, 200)
+    ann.post("/api/byok/AAPL/synthesis", headers=key, json={"report": "r"})
+    check("a customer's verdict is saved to their history",
+          len(ann.get("/api/research/AAPL/history").json()["runs"]), 1)
+    r = ann.get("/api/research/AAPL/report")
+    check("research on the owner's key is refused with the way forward",
+          (r.status_code, (r.json().get("detail") or {}).get("code")), (403, "own_key_required"))
+    os.environ["PERPLEXITY_API_KEY"], os.environ["GEMINI_API_KEY"] = "pplx-" + "s" * 40, "AIza" + "s" * 35
+    check("Model Court needs the customer's own keys, even when the owner has some",
+          ann.post("/api/model-court/AAPL").status_code, 400)
+    os.environ["PERPLEXITY_API_KEY"] = os.environ["GEMINI_API_KEY"] = ""
+
+    ann_id = next(a["id"] for a in accounts.list_accounts() if a["email"] == "carl@example.com")
+    accounts.set_suspended(ann_id, True)
+    r = ann.get("/api/byok/AAPL/report", headers=key)
+    check("an ended session is named, not called 'not enabled'",
+          (r.status_code, r.json()["code"]), (401, "session_expired"))
+    accounts.set_suspended(ann_id, False)
+    sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+
+    listed = owner.get("/api/admin/accounts").json()["accounts"]
+    check("the owner sees who has an account", "carl@example.com" in [a["email"] for a in listed])
+    check("the owner can suspend", owner.post(f"/api/admin/accounts/{ann_id}/suspend").json(), {"ok": True})
+    check("...which signs them out", ann.get("/api/positions").status_code, 401)
+    check("the owner can restore", owner.post(f"/api/admin/accounts/{ann_id}/restore").json(), {"ok": True})
+    check("an unknown account is a 404", owner.post("/api/admin/accounts/nope/suspend").status_code, 404)
+
+    # Approving someone who came through Google must not mint a guest key.
+    dora = TestClient(api.app)
+    sign_in(dora, fake, "g-dora", "dora@example.com", "Dora")
+    req = next(r for r in store.list_access_requests() if r["email_norm"] == "dora@example.com")
+    r = owner.post(f"/api/admin/requests/{req['id']}/approve").json()
+    check("approving a Google request mints no guest key", (r["ok"], r["guest_key"]), (True, None))
+    check("...and lets them in", sign_in(dora, fake, "g-dora", "dora@example.com").headers["location"], "/")
+
+    sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+    ann.delete("/api/session")
+    check("signing out ends the session", ann.get("/api/session").json()["authenticated"], False)
+    sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+    bobs = bob.get("/api/positions").json()
+    check("only a customer can delete an account", owner.delete("/api/account").status_code, 403)
+    check("a customer can delete their account", ann.delete("/api/account").json(), {"ok": True})
+    check("...and is signed out", ann.get("/api/session").json()["authenticated"], False)
+    check("...and is gone from the list",
+          "carl@example.com" in [a["email"] for a in owner.get("/api/admin/accounts").json()["accounts"]], False)
+    check("...without touching anyone else", bob.get("/api/positions").json(), bobs)
+
+
+def report():
+    print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
+    for name, got, want in FAIL:
+        print(f"  FAIL {name}\n       got  {got!r}\n       want {want!r}")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(report())
