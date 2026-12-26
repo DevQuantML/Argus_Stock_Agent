@@ -471,6 +471,7 @@ function chartRefs() {
   const refs = [];
   const q = state.quant || {}, s = state.stock || {}, mp = s.my_position || {};
   const add = (label, v, key) => {
+    if (v === null || v === undefined) return;      // Number(null) is 0
     if (Number.isFinite(Number(v))) refs.push({ label, value: Number(v), key });
   };
   add('DCF', q.dcf_intrinsic_value, 'dcf');

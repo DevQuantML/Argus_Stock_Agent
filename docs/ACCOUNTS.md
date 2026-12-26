@@ -56,8 +56,8 @@ Approve them, then tell them yourself: no email is sent.
 out everywhere at once and keeps their data; **RESTORE** lets them back in. You
 see their name, email and last sign-in, never their holdings.
 
-The owner can also delete a request (`DELETE /api/admin/access-requests/{id}`),
-whatever its status. It changes no account, session or guest key, and the same
+To delete a request, whatever its status, press **DELETE** beside it in
+**ACCESS://REQUESTS**. It changes no account, session or guest key, and the same
 address can ask again. To keep someone out, use DENY or SUSPEND instead.
 
 Limits: 1,000 accounts, and for each one 50 holdings, 50 watchlist tickers and

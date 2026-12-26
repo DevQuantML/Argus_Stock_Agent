@@ -1022,6 +1022,10 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
 
   // Positions
   host.appendChild(el('div', 'r-head', 'POSITIONS'));
+  if (!ro) {
+    host.appendChild(el('p', 'hint', 'Cost, stop and trim: in the unit the price is quoted in. '
+      + 'London (.L) is pence, not pounds.'));
+  }
   const ptab = el('div', 'ed-tab');
   ptab.appendChild(rowHead(['TICKER', 'SHARES', 'AVG COST', 'BUY DATE', 'STOP', 'TRIM', '']));
   for (const [t, p] of Object.entries(positions)) {
