@@ -537,31 +537,36 @@ def _budget_for(path: str) -> tuple[str, int, int] | None:
 
 
 # ── Failed-auth backstop ──────────────────────────────────────────────────
-# Keyed on the socket peer rather than _client_ip(), and deliberately so. This
-# is the layer that still holds when the forwarded-header configuration is
-# wrong: TRUST_PROXY set too high, a proxy that does not append, a chain that
-# changed underneath the operator. Rate limiting wants per-client granularity
-# and accepts proxy-derived identity to get it; brute-force defence wants an
-# identity nobody can influence, and accepts the coarseness that comes with it.
+# Two counts. One per visitor, as _client_ip() sees them, so that one stranger's
+# wrong keys do not shut the door on everybody behind the same proxy. And one
+# per socket peer, ten times higher, which still holds when the forwarded-header
+# configuration is wrong — TRUST_PROXY set too high, a proxy that does not
+# append — because no caller can influence it. With no proxy the two are the
+# same address and the lower limit is the one that bites.
 #
 # Only *failures* are counted, so a legitimate operator who types their key
 # correctly never touches this path however often they sign in.
 
-_AUTH_FAIL_MAX    = 10    # failed unlocks ...
-_AUTH_FAIL_WINDOW = 900   # ... per socket peer per 15 minutes
+_AUTH_FAIL_MAX        = 10     # failed unlocks per visitor ...
+_AUTH_FAIL_MAX_SHARED = 100    # ... and per socket peer ...
+_AUTH_FAIL_WINDOW     = 900    # ... in 15 minutes
 _auth_fail_store: dict[str, list[float]] = defaultdict(list)
 
 
-def _auth_failures_exceeded(socket_ip: str) -> bool:
-    """True when this socket peer has burned through its failed-unlock budget."""
-    now = time.time()
-    cutoff = now - _AUTH_FAIL_WINDOW
-    recent = [t for t in _auth_fail_store[socket_ip] if t > cutoff]
-    _auth_fail_store[socket_ip] = recent
-    return len(recent) >= _AUTH_FAIL_MAX
+def _auth_fail_buckets(request: Request) -> tuple[tuple[str, int], ...]:
+    return ((f"visitor:{_client_ip(request)}", _AUTH_FAIL_MAX),
+            (f"socket:{_socket_ip(request)}", _AUTH_FAIL_MAX_SHARED))
 
 
-def _record_auth_failure(socket_ip: str) -> None:
+def _auth_failures_exceeded(request: Request) -> bool:
+    """True when this visitor, or everyone at this socket peer together, has
+    burned through the failed-unlock budget."""
+    cutoff = time.time() - _AUTH_FAIL_WINDOW
+    return any(sum(t > cutoff for t in _auth_fail_store.get(key, ())) >= limit
+               for key, limit in _auth_fail_buckets(request))
+
+
+def _record_auth_failure(request: Request) -> None:
     """Count one failed unlock, pruning the store so it cannot grow unbounded."""
     now = time.time()
     cutoff = now - _AUTH_FAIL_WINDOW
@@ -569,7 +574,8 @@ def _record_auth_failure(socket_ip: str) -> None:
         for k in [k for k, v in _auth_fail_store.items()
                   if not v or all(t <= cutoff for t in v)]:
             del _auth_fail_store[k]
-    _auth_fail_store[socket_ip].append(now)
+    for key, _limit in _auth_fail_buckets(request):
+        _auth_fail_store[key] = [t for t in _auth_fail_store[key] if t > cutoff] + [now]
 
 
 # ── Task 3: API key auth dependency ───────────────────────────────────────
@@ -2015,12 +2021,11 @@ class SessionBody(BaseModel):
 def api_session_create(request: Request, body: SessionBody, response: Response):
     """Exchange AGENT_SECRET for an HttpOnly session cookie."""
     client_ip = _client_ip(request)
-    socket_ip = _socket_ip(request)
 
-    # Checked before the per-client limiter on purpose: this is the bound that
-    # survives a misconfigured proxy chain, so nothing spoofable gates it.
-    if _auth_failures_exceeded(socket_ip):
-        logger.warning("api_session_create: failed-unlock budget exhausted for %s", socket_ip)
+    # Checked before the per-client limiter on purpose: its shared half is the
+    # bound that survives a misconfigured proxy chain.
+    if _auth_failures_exceeded(request):
+        logger.warning("api_session_create: failed-unlock budget exhausted for %s", client_ip)
         return JSONResponse(
             status_code=429,
             content={"error": "too many failed attempts"},
@@ -2058,7 +2063,7 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
         # vs unauthorized" distinction, which protects against a guesser who
         # does NOT yet hold a key).
         if usage["revoked"] or usage["exhausted"]:
-            _record_auth_failure(socket_ip)
+            _record_auth_failure(request)
             logger.warning("api_session_create: rejected spent/revoked HR key from IP %s",
                            client_ip)
             return JSONResponse(
@@ -2076,7 +2081,7 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
         if gk is None or gk["dead"]:
             # Every miss feeds the socket backstop, so guest-key guessing gets
             # the same brute-force ceiling as operator-secret guessing for free.
-            _record_auth_failure(socket_ip)
+            _record_auth_failure(request)
             logger.warning("api_session_create: rejected unlock from IP %s", client_ip)
             if gk is not None:
                 # Saying "expired" reveals nothing: the caller already holds the
