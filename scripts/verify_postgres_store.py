@@ -31,6 +31,12 @@ seam for why the two are never mixed in one running process):
     the IS NOT DISTINCT FROM NULL-safety for owner rows
   - access-request anti-enumeration (new vs resubmission vs closed)
 
+And one thing store.py cannot have, a server that goes away between requests:
+  - a host that puts the database to sleep by itself (Neon: after 5 minutes)
+    closes the connection, and the next visitor must not see an error
+  - one failed connection attempt is tried again, a second is reported
+  - neither connecting nor a silent network can hold the one lock for long
+
 `store.py` (SQLite) needs none of this re-tested here — it already has its
 own harness and is untouched by this migration.
 
@@ -41,6 +47,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -85,6 +92,11 @@ if not _postgres_reachable(_DB_URL):
 # store_postgres.py's own "don't invent structure the app doesn't already
 # have" bias. Each table is dropped and recreated instead, same effect.
 os.environ["DATABASE_URL"] = _DB_URL
+# This harness covers a host that needs no help to sleep or wake. The Cloud SQL
+# sleep has its own, verify_db_power.py.
+os.environ.pop("DB_AUTOSLEEP", None)
+
+import psycopg2  # noqa: E402
 
 import store_postgres as store  # noqa: E402  (see ROOT insert above)
 
@@ -193,6 +205,63 @@ def main():
           any(r["payload"].get("i") == "guest-run" for r in guest_runs), True)
 
     # ── Access requests — anti-enumeration ──────────────────────────────
+    section("a database that goes to sleep by itself — the next visitor sees no error")
+    store.upsert_position("SLEEP", {"shares": 1, "avg_cost": 2})
+    dead = store._conn
+    with psycopg2.connect(_DB_URL) as other, other.cursor() as cur:
+        cur.execute("SELECT pg_terminate_backend(%s)", (dead.get_backend_pid(),))
+    other.close()
+    store._last_ok = time.monotonic() - 3600     # as if nobody came for an hour
+    try:
+        seen = "SLEEP" in store.positions()
+    except psycopg2.Error as exc:
+        seen = type(exc).__name__
+    check("the first read after the sleep works", seen, True)
+    check("...on a new connection", store._conn is not dead, True)
+
+    real_connect, attempts = psycopg2.connect, []
+
+    def flaky(failures):
+        def connect(*args, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) <= failures:
+                raise psycopg2.OperationalError("couldn't connect to compute node")
+            return real_connect(*args, **kwargs)
+        return connect
+
+    def read_with(failures):
+        attempts.clear()
+        store._reset_conn()
+        psycopg2.connect = flaky(failures)
+        try:
+            return "SLEEP" in store.positions()
+        except psycopg2.OperationalError as exc:
+            return type(exc).__name__
+        finally:
+            psycopg2.connect = real_connect
+
+    check("one failed connection attempt is tried again", read_with(1), True)
+    check("...and that is the second attempt", len(attempts), 2)
+    check("two failures in a row are reported", read_with(2), "OperationalError")
+    check("...after two attempts, not an endless loop", len(attempts), 2)
+    check("the store works again afterwards", read_with(0), True)
+    limits = store._conn.get_dsn_parameters()
+    check("connecting gives up after a few seconds",
+          0 < int(limits.get("connect_timeout") or 0) <= 10, True)
+    check("a silent network is given up on after a few seconds",
+          0 < int(limits.get("tcp_user_timeout") or 0) <= 10_000, True)
+
+    store._reset_conn()
+    store.DATABASE_URL = "'postgresql://me:SECRET@host/db?sslmode=require'"
+    try:
+        store.positions()
+        said = "no error"
+    except Exception as exc:  # noqa: BLE001
+        said = str(exc)
+    store.DATABASE_URL = _DB_URL
+    check("a mistyped address names the setting and hides the password",
+          ("DATABASE_URL" in said, "SECRET" in said), (True, False))
+
     section("access requests — new vs resubmission vs decided-is-inert")
     outcome, is_new = store.create_access_request("a@example.com", "a@example.com", "hi")
     check("a fresh address is new", (outcome, is_new), ("ok", True))

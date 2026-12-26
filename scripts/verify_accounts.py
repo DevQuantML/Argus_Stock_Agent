@@ -65,6 +65,8 @@ def main():
         for table in ("users", "access_requests", "sessions", "guest_keys",
                       "positions", "watchlist", "profile", "outlook", "research_runs"):
             run(f"DELETE FROM {table}")
+        if postgres:        # left by the upgrade check of an earlier run
+            run("ALTER TABLE access_requests DROP COLUMN IF EXISTS before_accounts")
     print(f"database: {'Postgres' if postgres else 'SQLite'}")
 
     storage(accounts, store)
