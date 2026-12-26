@@ -1093,7 +1093,7 @@ def main():
     # needs its own proof rather than assuming the synthesis route's coverage
     # generalises.
     saved_mc = api.run_model_court
-    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both": {
+    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both", **_kw: {
         "ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
         "perplexity": {"report": "p"}, "gemini": {"report": "g"},
         "analysis": "stub analysis", "analysis_note": None,
@@ -1233,7 +1233,7 @@ def main():
     saved_mc = api.run_model_court
     mc_calls = []
 
-    def fake_mc(ticker, question, pk, gk, provider_mode="both"):
+    def fake_mc(ticker, question, pk, gk, provider_mode="both", **_kw):
         mc_calls.append(ticker)
         return {"ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
                 "perplexity": {"report": "p"}, "gemini": {"report": "g"},

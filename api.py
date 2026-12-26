@@ -1979,6 +1979,10 @@ def api_model_court(
     if bad is not None:
         return bad
 
+    # The preview key may run on the owner's accounts, but not hear about them.
+    not_callers = tuple(name for name, key in (("perplexity", x_perplexity_key),
+                                               ("gemini", x_gemini_key))
+                        if ctx.is_hr and not key)
     if ctx.is_owner or ctx.is_hr:
         if not x_perplexity_key and provider_mode in ("both", "perplexity"):
             x_perplexity_key = os.getenv("PERPLEXITY_API_KEY") or x_perplexity_key
@@ -2012,7 +2016,7 @@ def api_model_court(
 
     try:
         result = run_model_court(ticker, question, x_perplexity_key, x_gemini_key,
-                                  provider_mode=provider_mode)
+                                  provider_mode=provider_mode, not_callers=not_callers)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
         if "error" in result:

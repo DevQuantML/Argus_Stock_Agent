@@ -1179,7 +1179,7 @@ def run_research_module(ticker: str, module: str, question: str | None = None,
         # a .env file on someone else's server. The operator gets the specific
         # reason from the logger.error above.
         return {
-            "error": "the research provider is unavailable right now",
+            "error": _UNAVAILABLE,
             "reason": st.get("reason", "error"),
             "cost_incurred": st.get("cost_incurred", True),
             "ticker": ticker,
@@ -1234,7 +1234,7 @@ def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None =
     )
     if st.get("failed"):
         return {
-            "error": "the research provider is unavailable right now",
+            "error": _UNAVAILABLE,
             "reason": st.get("reason", "error"),
             "cost_incurred": st.get("cost_incurred", True),
             "ticker": ticker,
@@ -1421,6 +1421,20 @@ def _reason_text(reason: str | None) -> str:
     return _PROVIDER_REASON_TEXT.get(reason, _PROVIDER_REASON_TEXT["error"])
 
 
+# For a reader whose key it was not.
+_UNAVAILABLE = "the research provider is unavailable right now"
+
+
+def _without_reason(side: dict | None) -> dict | None:
+    """A Model Court side for a reader whose key it did not run on. Whether a key
+    was refused or an account is out of credit is for its owner to know. A missing
+    price has nothing to do with either, so that one is still named."""
+    if side is None or "error" not in side or side.get("reason") == "no_price":
+        return side
+    return {**{k: v for k, v in side.items() if k != "reason"},
+            "error": _UNAVAILABLE, "report": f"Research generation failed — {_UNAVAILABLE}."}
+
+
 # The predecessor of this prompt asked for a document diff — four mandatory
 # sections, two of them "what A caught that B missed" and its mirror — and
 # explicitly forbade "a third opinion or a new verdict of your own". Both
@@ -1539,7 +1553,8 @@ _MODEL_COURT_PROVIDER_MODES = ("both", "perplexity", "gemini")
 
 def run_model_court(ticker: str, question: str | None,
                      perplexity_key: str, gemini_key: str,
-                     provider_mode: str = "both") -> dict:
+                     provider_mode: str = "both",
+                     not_callers: tuple[str, ...] = ()) -> dict:
     """
     Run Perplexity and/or Gemini on the same ticker, using the caller's own
     key(s), then (in "both" mode) produce a comparison of what each caught.
@@ -1554,6 +1569,9 @@ def run_model_court(ticker: str, question: str | None,
     api.py's own validation is mode-aware for the same reason: it must not
     demand a Gemini key from someone who explicitly asked for
     Perplexity-only, or vice versa.
+
+    `not_callers` — the providers whose key belongs to someone other than the
+    caller ("perplexity", "gemini"). Their failures are named in general terms.
 
     Always returns a dict — never raises. In "both" mode, degrades
     gracefully: if one side fails, the side that succeeded is still
@@ -1586,6 +1604,10 @@ def run_model_court(ticker: str, question: str | None,
             pplx_result = pplx_future.result()
         if gemini_future is not None:
             gemini_result = gemini_future.result()
+    if "perplexity" in not_callers:
+        pplx_result = _without_reason(pplx_result)
+    if "gemini" in not_callers:
+        gemini_result = _without_reason(gemini_result)
 
     # "not requested" reads as neither True nor False in ok-terms — only a
     # side that actually ran can be judged ok/not-ok. Keeps the "both failed"
@@ -1656,7 +1678,9 @@ def run_model_court(ticker: str, question: str | None,
                     system=_MODEL_COURT_SYSTEM,
                 )
                 if not analysis:
-                    analysis_note = "Master analysis failed — check your Perplexity key and try again."
+                    analysis_note = ("Master analysis failed — "
+                                     + (f"{_UNAVAILABLE}." if "perplexity" in not_callers
+                                        else "check your Perplexity key and try again."))
         except ValueError as exc:
             logger.error("run_model_court: analysis stage: %s", exc)
             analysis_note = "Master analysis could not run."

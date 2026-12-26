@@ -457,8 +457,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   `run_research_module`/`run_synthesis`, which deliberately generalise every
   reason because a guest must never be told to fix the *owner's* `.env`,
   Model Court's failure is about the *caller's own* key, so naming it is the
-  actionable, correct thing to do here specifically. A result with a top-level
-  `error` is never saved to history.
+  actionable, correct thing to do here specifically. The exception is a preview
+  key running on the server's keys: it gets the general text and no `reason`
+  (`not_callers`). A result with a top-level `error` is never saved to history.
   **A second, related bug this fix immediately surfaced**: `api.js`'s
   `runModelCourt()` wrapped its response in `throwIfErrorField()` — a helper
   built for routes where a 200-with-`error` means the whole call was

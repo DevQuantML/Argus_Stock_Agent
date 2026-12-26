@@ -54,6 +54,7 @@ Run:  python scripts/verify_byok_visitor.py
 Exit: 0 all passed, 1 any failed
 """
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -697,8 +698,9 @@ def main():
 
             def create(model, messages, **_kwargs):
                 asked.append(name)
-                if name in faults:
-                    raise RuntimeError(faults[name])
+                step = "analysis" if messages[0]["content"] == pr._MODEL_COURT_SYSTEM else name
+                if step in faults:
+                    raise RuntimeError(faults[step])
                 return SimpleNamespace(choices=[SimpleNamespace(
                     message=SimpleNamespace(content=f"{name} text"))])
             client = SimpleNamespace(api_key="k" * 30, chat=SimpleNamespace(
@@ -743,6 +745,43 @@ def main():
             r = mc_hr.post(f"/api/model-court/AAPL?provider_mode={mode}", headers=both_keys)
         check(f"preview key, {label}: {used} run used",
               (r.status_code, store.hr_usage(hr_id)["runs_used"]), (200, used))
+
+    # Whose key it was decides who hears why it failed. The preview key may run
+    # on the server's keys, and the state of that account is the owner's alone.
+    broke = "Error code: 429 - Your prepayment credits are depleted."
+    general = "the research provider is unavailable right now"
+    account = re.compile(r"(?i)rejected|credit|quota|top it up|your \w+ key|\bauth\b|ratelimit")
+    os.environ["PERPLEXITY_API_KEY"], os.environ["GEMINI_API_KEY"] = good_pplx, good_gemini
+    try:
+        for label, faults in (("both refused", {"perplexity": refused, "gemini": broke}),
+                              ("Perplexity out of credit", {"perplexity": broke}),
+                              ("the analysis refused", {"analysis": broke})):
+            store.reset_hr_budget(hr_id)
+            ticker = f"HP{len(PASS)}"
+            with ai(**faults):
+                body = mc_hr.post(f"/api/model-court/{ticker}").json()
+            check(f"preview key on the server's keys, {label}: general text only",
+                  ([body[s].get("error") for s in ("perplexity", "gemini")],
+                   any("reason" in body[s] for s in ("perplexity", "gemini")), account.findall(str(body))),
+                  ([general if s in faults else None for s in ("perplexity", "gemini")], False, []))
+            check("...in the saved run as well",
+                  account.findall(mc_hr.get(f"/api/research/{ticker}/history").text), [])
+            with ai(**faults):
+                body = mc_owner.post(f"/api/model-court/{ticker}").json()
+            check(f"CONTROL: the owner, {label}: told exactly", bool(account.search(str(body))), True)
+        store.reset_hr_budget(hr_id)
+        with ai(perplexity=refused, gemini=refused):
+            body = mc_hr.post("/api/model-court/AAPL", headers={"X-Perplexity-Key": good_pplx}).json()
+        check("preview key, its own Perplexity key and the server's Gemini key: exact, then general",
+              [(body[s].get("error"), body[s].get("reason")) for s in ("perplexity", "gemini")],
+              [("the key was rejected", "auth"), (general, None)])
+        check("...and the run that cost nothing is still given back", store.hr_usage(hr_id)["runs_used"], 0)
+        with yahoo(None), ai():
+            body = mc_hr.post("/api/model-court/AAPL").json()
+        check("...while a missing price is named, whichever keys the run is on",
+              ["nothing was charged" in str(body[s].get("error")) for s in ("perplexity", "gemini")], [True, True])
+    finally:
+        os.environ["PERPLEXITY_API_KEY"] = os.environ["GEMINI_API_KEY"] = ""
 
     market.stop()
     store.reset_hr_budget(hr_id)
