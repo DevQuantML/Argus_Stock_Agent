@@ -139,6 +139,23 @@ def main():
     store.destroy_session(token)
     check("a destroyed session no longer resolves", store.session_info(token), None)
 
+    old_secret = os.environ.get("AGENT_SECRET")
+    try:
+        os.environ["AGENT_SECRET"] = "harness-secret-one"
+        token, _ = store.create_session("owner")
+        os.environ["AGENT_SECRET"] = "harness-secret-two"
+        check("a session is not found under a changed AGENT_SECRET",
+              store.session_info(token), None)
+        os.environ["AGENT_SECRET"] = "harness-secret-one"
+        check("...and is found again with the old one back",
+              store.session_info(token) is not None, True)
+        store.destroy_session(token)
+    finally:
+        if old_secret is None:
+            os.environ.pop("AGENT_SECRET", None)
+        else:
+            os.environ["AGENT_SECRET"] = old_secret
+
     past = datetime.now(timezone.utc) - timedelta(days=1)
     expired_token, _ = store.create_session("owner", expires_at=past)
     check("an already-expired session resolves to None",

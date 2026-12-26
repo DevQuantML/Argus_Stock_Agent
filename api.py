@@ -2656,10 +2656,9 @@ def api_admin_hr_key_reset():
 def api_admin_revoke_all():
     """Kill switch for every guest at once.
 
-    Worth knowing why this exists: rotating AGENT_SECRET does NOT log anyone
-    out. Sessions are validated from the cookie before the secret is consulted,
-    so a rotated secret leaves every existing session — owner and guest — alive.
-    This is the actual revocation path.
+    Changing AGENT_SECRET signs out everyone who used it or a guest key, but
+    a guest key that is still valid can be redeemed again. This signs guests
+    out without changing the secret, and kills the keys too.
     """
     try:
         return {"ok": True, "revoked": store.revoke_all_guest_access()}

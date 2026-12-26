@@ -137,7 +137,7 @@ that attribute out of provider messages before logging them.
 
 | Key | Lives in | Purpose |
 |---|---|---|
-| `AGENT_SECRET` | `.env` **and** the browser Settings drawer | A password you choose — or the server generates one for you on first run and prints it once to the console. Gates `/api/research/*` so nobody else spends your credits. |
+| `AGENT_SECRET` | `.env` **and** the browser Settings drawer | A password you choose — or the server generates one for you on first run and prints it once to the console. Gates `/api/research/*` so nobody else spends your credits. Changing it signs out every owner, guest and preview session (session rows are stored under an HMAC keyed with it); customers who sign in with Google are unaffected. |
 | `PERPLEXITY_API_KEY` | `.env`, settable from the browser's **◈ CONFIG** (owner-only, write-only) | Provider credential. `POST /api/settings/provider-key` lets an already-unlocked owner set or clear it live, no restart — the value is never sent back to any browser once saved, matching `AGENT_SECRET`'s own write-only pattern. |
 | `GROQ_API_KEY` | Same as above | Fallback provider credential. Same route, same write-only guarantee. |
 | a **guest key** (`gk_…`) | issued by the owner, stored **hashed** in `guest_keys` | A 24-hour credential handed to one other person. Redeemed at `POST /api/session` like `AGENT_SECRET`, but yields a `tier='guest'` session: read-only on the book, and worth exactly **one** 5-stage research dive on **one** ticker. The raw key exists only in the approve response — the database holds SHA-256 and a 6-char display prefix. |

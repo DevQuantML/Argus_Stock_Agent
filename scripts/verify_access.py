@@ -1348,6 +1348,47 @@ def main():
     finally:
         os.environ["AGENT_SECRET"] = old_secret
 
+    section("a changed AGENT_SECRET signs its sessions out")
+    api._rate_limit_store.clear()
+    old_secret = os.environ["AGENT_SECRET"]
+    new_secret = "another-harness-secret"
+    so, sg, sh = (TestClient(api.app) for _ in range(3))
+
+    def signed_in(c):
+        return c.get("/api/session").json()["authenticated"]
+
+    _, shared_key, _ = store.create_guest_key("secret-change")
+    so.post("/api/session", json={"key": old_secret})
+    sg.post("/api/session", json={"key": shared_key})
+    sh.post("/api/session", json={"key": derive_hr_key(old_secret)})
+    shared_id = store.guest_key_for(shared_key)["id"]
+    store.consume_guest_unit(shared_id, "NVDA", "report")
+    used_before = store.guest_usage(shared_id)
+    check("CONTROL: owner, guest and preview are all signed in",
+          [signed_in(so), signed_in(sg), signed_in(sh)], [True, True, True])
+    try:
+        os.environ["AGENT_SECRET"] = new_secret
+        check("the owner's cookie is refused", so.get("/api/portfolio").status_code, 401)
+        check("...the guest's too", sg.get("/api/positions").status_code, 401)
+        check("...and the preview's", sh.get("/api/positions").status_code, 401)
+        r = sg.post("/api/session", json={"key": shared_key})
+        check("the same guest key signs in again", (r.status_code, r.json().get("tier")), (200, "guest"))
+        check("...with the same stages used", store.guest_usage(shared_id), used_before)
+    finally:
+        os.environ["AGENT_SECRET"] = old_secret
+    check("with the old secret back the same cookie works",
+          so.get("/api/portfolio").status_code, 200)
+
+    other = TestClient(api.app)
+    other.post("/api/session", json={"key": old_secret})
+    mine = so.cookies.get(api.SESSION_COOKIE)
+    check("revoking other owner sessions removes them",
+          store.revoke_other_owner_sessions(mine) >= 1, True)
+    check("...the other is out, the caller stays",
+          [signed_in(other), signed_in(so)], [False, True])
+    so.delete("/api/session")
+    check("signing out removes the row", store.session_info(mine), None)
+
     # ── Final cost assertion ───────────────────────────────────────────────
     section("cost — no unintended provider call remains outstanding")
     check("provider invocation count since the last deliberate stub hit", calls, [])

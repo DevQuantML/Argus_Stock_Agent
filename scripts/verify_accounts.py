@@ -579,6 +579,12 @@ def account_routes(api, accounts, store):
     check("...and lets them in", sign_in(dora, fake, "g-dora", "dora@example.com").headers["location"], "/")
 
     sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+    os.environ["AGENT_SECRET"] = "another-harness-secret"
+    try:
+        check("a customer stays signed in when AGENT_SECRET changes",
+              ann.get("/api/positions").status_code, 200)
+    finally:
+        os.environ["AGENT_SECRET"] = "harness-only-secret"
     ann.delete("/api/session")
     check("signing out ends the session", ann.get("/api/session").json()["authenticated"], False)
     sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")

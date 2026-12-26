@@ -16,6 +16,7 @@ Design notes:
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -548,6 +549,13 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _session_hash(token: str) -> str:
+    # Keyed with the owner's password, so changing it signs sessions out.
+    # Read at call time, like everywhere else that uses it.
+    secret = os.getenv("AGENT_SECRET") or ""
+    return hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def create_session(tier: str = "owner", guest_key_id: int | None = None,
                    expires_at: datetime | None = None) -> tuple[str, datetime]:
     """Return (raw_token, expires_at). Only the hash is persisted.
@@ -565,7 +573,7 @@ def create_session(tier: str = "owner", guest_key_id: int | None = None,
     expires = expires_at or (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS))
     _exec("INSERT INTO sessions (token_hash, created_at, expires_at, tier, guest_key_id) "
           "VALUES (?,?,?,?,?)",
-          (_hash_token(token), _now(), expires.isoformat(), tier, guest_key_id))
+          (_session_hash(token), _now(), expires.isoformat(), tier, guest_key_id))
     return token, expires
 
 
@@ -590,7 +598,7 @@ def session_info(token: str) -> dict | None:
              FROM sessions s
              LEFT JOIN guest_keys g ON g.id = s.guest_key_id
             WHERE s.token_hash = ?""",
-        (_hash_token(token),),
+        (_session_hash(token),),
     )
     if not rows:
         return None
@@ -632,7 +640,7 @@ def session_info(token: str) -> dict | None:
 
 def destroy_session(token: str) -> None:
     if token:
-        _exec("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+        _exec("DELETE FROM sessions WHERE token_hash = ?", (_session_hash(token),))
 
 
 def purge_expired_sessions() -> None:
@@ -795,8 +803,10 @@ def revoke_guest_key(key_id: int) -> bool:
 
 
 def revoke_all_guest_access() -> int:
-    """Kill switch. Rotating AGENT_SECRET logs nobody out — sessions are checked
-    before the secret is ever consulted — so this is the real one."""
+    """Kill switch for guests: revokes every key and ends every guest session.
+
+    Changing AGENT_SECRET also signs everyone out, but a guest key that is
+    still valid can be redeemed again. This ends the keys, secret unchanged."""
     with _lock:
         c = _connect()
         cur = c.execute("UPDATE guest_keys SET revoked_at = ? WHERE revoked_at IS NULL", (_now(),))
@@ -818,7 +828,7 @@ def revoke_other_owner_sessions(current_token: str) -> int:
         c = _connect()
         cur = c.execute(
             "DELETE FROM sessions WHERE tier = 'owner' AND token_hash != ?",
-            (_hash_token(current_token),),
+            (_session_hash(current_token),),
         )
         c.commit()
         return cur.rowcount
