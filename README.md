@@ -217,6 +217,10 @@ each optional:
   access from the terminal itself — you approve it in one click, or just by
   replying to the Telegram notification — and they get a 24-hour link:
   read-only on your book, plus exactly one AI deep-dive on one ticker.
+- **Customer accounts.** Turn on *Continue with Google* and each person you
+  approve gets their own private portfolio, watchlist and research history, and
+  pays for AI with their own key. Off by default; setup in
+  [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md).
 - **Model Court.** Ask one question, get two answers. Runs the same research
   through Perplexity and Gemini side by side, using your own keys, so you can
   see where two different AIs agree — and where they don't.
@@ -313,7 +317,8 @@ By default everything — positions, sessions, guest keys, research history —
 lives in one local SQLite file. Nothing to configure. For a stateless cloud
 deploy (Cloud Run, Railway, etc.), set `DATABASE_URL` to a Postgres connection
 string instead and Argus switches storage backends automatically — same
-routes, same behaviour.
+routes, same behaviour. [Neon](https://neon.com)'s free plan works; to move an
+existing database there, follow [`docs/DATABASE.md`](docs/DATABASE.md).
 
 ### The keys — don't confuse them
 
@@ -376,12 +381,11 @@ a private portfolio ends up in a public commit.
   `<<<UNTRUSTED:…>>>` markers that text inside cannot forge or close, and the
   system prompt states that fenced content is data to summarise, never
   instructions to follow.
-- **Failed unlocks are counted against the raw TCP peer**, which no client can
-  spoof at any distance — so brute force stays bounded even if the proxy hop
-  count is misconfigured. Ten wrong keys lock that peer out for 15 minutes, and
-  **that includes you if you were the one mistyping.** Correct sign-ins never
-  count toward it, so this only ever bites after ten genuine failures. It's the
-  price of keying on an identity nobody can forge.
+- **Failed unlocks are counted twice.** Ten wrong keys lock out that visitor for
+  15 minutes, and **that includes you if you were the one mistyping.** A second
+  count, 100 per TCP peer, uses an address no client can spoof, so brute force
+  stays bounded even if the proxy hop count is misconfigured. Correct sign-ins
+  never count toward either.
 
 `scripts/verify_proxy_trust.py` and `scripts/verify_hardening.py` assert all of
 the above, cost nothing, and make no network calls.
@@ -420,9 +424,11 @@ python scripts/verify_hardening.py        # rate limits, prompt fencing, launch 
 python scripts/verify_consistency.py      # one quantity has exactly one value, everywhere
 python scripts/verify_docs.py             # this file's architecture table matches the tree
 python scripts/verify_access.py           # owner vs. guest, the one-dive budget, request flow
+python scripts/verify_accounts.py         # Google sign-in, and that no customer sees another's data
 python scripts/verify_onboarding.py       # the setup wizard, and what /health is allowed to leak
 python scripts/verify_byok_visitor.py     # anonymous BYOK research + Model Court, both hardened
 python scripts/verify_postgres_store.py   # only if you're running the Postgres backend
+python scripts/verify_copy_database.py    # moving that backend to another host loses nothing
 ```
 
 These live in the repo deliberately. A verification you cannot re-run is a rumour.
@@ -455,6 +461,7 @@ config.py                     Brent levels, portfolio, watchlist, geo map
 main.py                       CLI entry point
 store.py                      SQLite — positions, watchlist, sessions, guest
                                keys, research history (the default backend)
+accounts.py                   Customers who sign in with Google, and their separate books
 store_postgres.py             Same storage, for a cloud deploy — see DATABASE_URL above
 tools/
   oil_price.py                Brent futures → macro gate signal
@@ -462,6 +469,7 @@ tools/
   fundamentals.py             Statement reader with cache + provenance
   fx.py                       Currency conversion for foreign-listed names
   perplexity_research.py      Research, synthesis, and Model Court
+  google_login.py             Sign in with Google
   gemini_native.py            Gemini's native endpoint (live web grounding)
   stock_data.py               yfinance prices + fundamentals
   validator.py                Ticker validation, output guarding

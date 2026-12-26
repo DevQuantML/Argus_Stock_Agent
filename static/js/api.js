@@ -12,14 +12,17 @@
 export const auth = {
   authenticated: false,
   stale: false,        // true when the last refresh could not reach the server
-  tier: null,          // 'owner' | 'guest' | 'hr' | null — null means no session at all
+  tier: null,          // 'owner' | 'guest' | 'hr' | 'user' | null — null means no session at all
   guest: null,         // {expires_at, dive_ticker, modules_total, modules_used, exhausted}
   hr: null,            // {runs_total, runs_used, runs_left, exhausted, slots} — the HR preview key
+  user: null,          // {name, email} — someone signed in with Google
+  google: false,       // whether "Continue with Google" is set up on this server
 
   has()     { return auth.authenticated; },
   isOwner() { return auth.tier === 'owner'; },
   isGuest() { return auth.tier === 'guest'; },
   isHr()    { return auth.tier === 'hr'; },
+  isUser()  { return auth.tier === 'user'; },
 
   /* 'visitor' is a frontend-only tier: someone browsing with no session at all.
      The server never issues it, so it is derived here rather than read. */
@@ -57,6 +60,9 @@ export const auth = {
     auth.tier  = (d && d.tier) || null;
     auth.guest = (d && d.guest) || null;
     auth.hr    = (d && d.hr) || null;
+    auth.user  = (d && d.user) || null;
+    // About the server, not the caller, so losing a session does not clear it.
+    if (d && typeof d.google === 'boolean') auth.google = d.google;
   },
 
   async refresh() {
@@ -416,6 +422,9 @@ export const getWatchlist = ()      => request('/api/watchlist');
 export const addWatch     = (t, n)  => request('/api/watchlist', { method: 'POST', body: { ticker: t, note: n || '' } });
 export const delWatch     = (t)     => request(`/api/watchlist/${encodeURIComponent(t)}`, { method: 'DELETE' });
 
+/* Erases the signed-in customer's account and everything in it. */
+export const deleteAccount = ()     => request('/api/account', { method: 'DELETE' });
+
 export const getAnalytics = ()      => request('/api/portfolio/analytics');
 export const getOutlook   = ()      => request('/api/portfolio/outlook');
 
@@ -450,6 +459,9 @@ export const adminRevoke   = (id)  => request(`/api/admin/guest-keys/${id}/revok
 export const adminRevokeAll= ()    => request('/api/admin/sessions/revoke-all', { method: 'POST' });
 export const adminHrKey    = ()    => request('/api/admin/hr-key');
 export const adminHrKeyReset = ()  => request('/api/admin/hr-key/reset', { method: 'POST' });
+export const adminAccounts = ()    => request('/api/admin/accounts');
+export const adminAccount  = (id, action) =>          // 'suspend' | 'restore'
+  request(`/api/admin/accounts/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
 export const runOutlook   = ({ signal } = {}) =>
   request('/api/portfolio/outlook', { method: 'POST', signal }).then(d => {
     if (d && d.error) throwIfErrorField(d);

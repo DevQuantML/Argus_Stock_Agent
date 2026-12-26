@@ -42,8 +42,17 @@ jobs:
       - run: python scripts/verify_docs.py
       - run: python scripts/verify_access.py
       - run: python scripts/verify_onboarding.py
+      # Customer accounts, once on each storage backend.
+      - run: python scripts/verify_accounts.py
+      - run: python scripts/verify_accounts.py
+        env:
+          DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
       - run: python scripts/verify_byok_visitor.py
       - run: python scripts/verify_postgres_store.py
+        env:
+          DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      # Moving the data to another host. Creates two scratch databases there.
+      - run: python scripts/verify_copy_database.py
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
       # The sleep/wake path. Its Postgres half needs the same service container

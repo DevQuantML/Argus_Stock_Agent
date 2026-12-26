@@ -46,13 +46,17 @@ store.py                      SQLite — positions, watchlist, sessions, profile
                               guest keys + dive budget, access requests. The
                               default backend for local dev and every free
                               harness; never edited or replaced.
+accounts.py                   customers who sign in with Google: their users, sessions and
+                               books, in tables of their own on either backend; OwnerBook
+                               and UserBook are the only way a route reaches a book
 db_power.py                   OPT-IN: start/stop the Cloud SQL instance (sleep when idle,
                               wake on demand) via the Admin API; stdlib only
-store_postgres.py             Cloud SQL sibling of store.py, same public
+store_postgres.py             Postgres sibling of store.py, same public
                               surface, only reached when DATABASE_URL is set
                               (Cloud Run deploy) — see the sys.modules gotcha
                               below
 tools/perplexity_research.py  the ONLY AI path — prompts, modules, synthesis
+tools/google_login.py         Sign in with Google (OpenID Connect, stdlib only)
 tools/gemini_native.py        Gemini's native endpoint wearing the OpenAI client's shape
                                (grounding is impossible via the compat endpoint)
 tools/quant.py                DCF, ROIC, FCF yield, PEG, Sharpe, Beta (pure Python)
@@ -67,7 +71,10 @@ tools/hr_key.py               derives the HR preview key from AGENT_SECRET (no s
 tools/setup_wizard.py         guided .env key setup — python main.py setup
 static/                       frontend — index.html, style.css, js/*.js (ES modules)
 scripts/verify_*.py           free harnesses — run before any PR
+scripts/copy_database.py      copies one ARGUS Postgres into another, empty one: all or nothing
 docs/HANDOFF.md               design decisions, open items, verification log
+docs/ACCOUNTS.md              turning on Google sign-in, approving and suspending customers
+docs/DATABASE.md              moving the live database from Cloud SQL to Neon's free plan
 docs/SETUP.md                 bring-your-own-key walkthrough — Groq (free) / Perplexity (paid)
 ```
 
@@ -147,10 +154,10 @@ modal before any paid stage; do not add a code path that bypasses it.
 
 ## Access tiers
 
-Four of them. The server-side gates (`require_owner`/`require_session`) still
-only ever check TWO storage values — `tier` ('owner'/'guest') — because the
-fourth tier below is not a new tier at all: it is a `role` column on top of
-the existing `tier='guest'` row. See `AuthCtx` in `api.py` and the "HR
+Five of them. `sessions.tier` still only ever holds TWO values,
+'owner' and 'guest'. The hr tier below is not a third: it is a `role` column on
+top of the existing `tier='guest'` row. Customers are not in that table at all:
+their sessions live in `user_sessions` (see "Customer accounts" below). See `AuthCtx` in `api.py` and the "HR
 preview key, storage" gotcha further down for why.
 
 | Tier | How they arrive | What they get |
@@ -158,6 +165,7 @@ preview key, storage" gotcha further down for why.
 | **visitor** | "Continue without a key" on the landing — no session at all | Quant, charts, history, news, earnings, the Brent gate. Frontend-only tier; the server never issues it. |
 | **guest** | A 24-hour `gk_…` key the owner issued | Visitor features, plus **read-only** sight of the owner's book, plus exactly one 5-stage dive on one ticker. |
 | **hr** | The `hr_…` preview key, derived from `AGENT_SECRET` (`tools/hr_key.py`) | Everything a guest gets, PLUS full owner-level **read** access to the whole book (positions, cost basis, thesis, P&L, analytics, history, geo) — still **zero write** access anywhere, and still denied the admin view and the two unbudgeted paid routes. Spends from a pool of **5 research runs**, not 5 stages of one dive — any ticker, either mode (a staged dive or Model Court), Model Court funded by the owner's own server-configured provider keys. Stored as an ordinary `tier='guest'` session; `/api/session` reports it to the browser as `tier: "hr"`. |
+| **user** | Google sign-in, once the owner approves the email (or `ACCOUNTS_OPEN=1`) | A customer. Full read **and write** on their OWN book, which starts empty. Never sees the owner's book, the admin view or the owner's paid routes. AI research and Model Court run on their own provider keys only. |
 | **owner** | `AGENT_SECRET` | Everything, plus the admin view. |
 
 `app.js` **derives** the tier — `const tier = () => api.auth.effectiveTier()` —
@@ -535,6 +543,14 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   than `run_perplexity_research` itself, so the real strip logic actually
   executes under test. **This was found by curling the live deployment after
   redeploying, not by re-reading the diff** — the discipline that caught it.
+- **Superseded detail in the two entries around this one:** `stock` no longer
+  carries `my_position`/`watchlist` for anybody, so there is nothing left to
+  strip. `get_price_and_fundamentals()` returns market data only; the one route
+  that shows holdings adds them itself with `add_book_context(data, book, …)`,
+  and prompts get them from `_book_block(ticker, caller_book)`, where
+  `caller_book` is what `_caller_book(override, book)` says THIS caller may see:
+  the owner's own book on the owner's own provider, a customer's own book when
+  the route passed it, otherwise nothing. The lessons below still stand.
 - **The same book leak had a SECOND path — the prompt — and the fix above
   never touched it.** Stripping `my_position`/`watchlist` off `stock` cleans
   what comes BACK. It says nothing about what goes OUT. `_build_context()`
@@ -1059,6 +1075,8 @@ with the provider keys blanked. **Run them all before any PR.**
 scripts/verify_quant.py           the numbers are right
 scripts/verify_metric_status.py   the absences are right, and FX converts
 scripts/verify_access.py          owner vs guest, the one-dive budget, request flow
+scripts/verify_accounts.py        customers: Google sign-in, separate books, every route as every
+                                   caller (SQLite, or Postgres when DATABASE_URL is set)
 scripts/verify_hardening.py       limiter budgets, backstop, prompt fencing, launch flags
 scripts/verify_proxy_trust.py     TRUST_PROXY hop-count boundary
 scripts/verify_consistency.py     one quantity, one value — P&L rounding and ?v=
@@ -1068,6 +1086,8 @@ scripts/verify_onboarding.py      the setup wizard's .env writer, and what /heal
 scripts/verify_postgres_store.py  store_postgres.py against a REAL local Postgres — the one
                                    harness here that needs a database running, not free-as-in-
                                    zero-setup; skips cleanly (exit 0) if none is reachable
+scripts/verify_copy_database.py   copy_database.py moves everything or nothing (needs a Postgres,
+                                   like the one above)
 scripts/verify_byok_visitor.py    anonymous self-funded research: opt-in, key-scoped, never persisted;
                                    also Model Court: session gate, dual-key, graceful degradation
 ```
@@ -1075,7 +1095,7 @@ scripts/verify_byok_visitor.py    anonymous self-funded research: opt-in, key-sc
 One line to run the free set:
 
 ```
-python scripts/verify_access.py && python scripts/verify_hardening.py && python scripts/verify_proxy_trust.py && python scripts/verify_consistency.py && python scripts/verify_docs.py && python scripts/verify_ticker_validation.py && python scripts/verify_onboarding.py && python scripts/verify_byok_visitor.py
+python scripts/verify_access.py && python scripts/verify_accounts.py && python scripts/verify_hardening.py && python scripts/verify_proxy_trust.py && python scripts/verify_consistency.py && python scripts/verify_docs.py && python scripts/verify_ticker_validation.py && python scripts/verify_onboarding.py && python scripts/verify_byok_visitor.py
 ```
 
 `verify_access.py` is the one to extend when touching auth. Its cost safety is
@@ -1096,6 +1116,74 @@ metrics back is correct behaviour), **True asserts** the converted DCF, the
 FCF yield scale, and that `sources.dcf.fx` records the rate. Do not collapse
 those three into a boolean; a plain truth test either goes flaky on an
 upstream outage or goes blind to the regression.
+
+## Customer accounts (Google sign-in) — opt-in
+
+Inert unless `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `PUBLIC_BASE_URL` are
+all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
+`docs/superpowers/specs/2026-12-26-google-sign-in-design.md`.
+
+- **A route reaches a book only through `_book(ctx)` in `api.py`**, which returns
+  an `OwnerBook` or a `UserBook` with the same methods. Never call
+  `store.positions()`, `store.watchlist()`, `store.profile()` or the research
+  history functions from a route: that reads the OWNER's data whoever is asking.
+  `verify_accounts.py` fails the build on it, and also calls every route as every
+  caller looking for the owner's and another customer's planted data. A new route
+  is swept automatically.
+- **Which gate to use.** `require_owner`: owner only. `require_writer`: anyone
+  with a book of their own to edit (owner or customer). `require_session`: any
+  signed-in caller, returns the ctx. `require_auth`: research on the owner's
+  paid keys, so it refuses a customer with `403 own_key_required`.
+- **Customers never spend the owner's money.** Their research goes through
+  `/api/byok/*` with their own key, and works even with `ALLOW_BYOK_VISITORS` off.
+  Model Court's fallback to the server's keys stays owner and hr only.
+- **A person is their Google account ID (`sub`), never their email.** An address
+  can pass to someone else; a new Google account with an old address gets a
+  separate, empty account.
+- **Customer tokens start with `u.`** and only their SHA-256 is stored. A dead
+  one is a signed-out caller, never a fall-through to another tier. On
+  `/api/byok/*` it answers `401 session_expired`, so research is not run and then
+  lost with nowhere to save it.
+- **`access_requests.via`** is `google` for a request that came through sign-in.
+  Approving one mints no guest key (`guest_key: null`). It is sticky, so a later
+  form post with the same email cannot turn it back into a key request.
+- **Deleting an account also deletes that person's access requests**, so coming
+  back needs a new approval.
+- **`PUBLIC_BASE_URL` decides the callback address, never the Host header**,
+  which the caller writes.
+- **The Google button is a plain link.** The page policy is `form-action 'none'`.
+  Its colours and wording follow Google's branding rules, so it does not take the
+  accent colour.
+- **A customer's AI key lives in `state.selfKey`**, in memory only, the same rule
+  as an anonymous visitor's. Signing out or deleting the account reloads the
+  page, so nothing of theirs stays on screen.
+- **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
+  or sending anything new about them means changing it in the same commit.
+- **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket
+  address in 15 minutes. Behind a proxy every visitor shares one socket address,
+  so the old single count of 10 let one stranger lock everyone out. The shared
+  count is still there because it is the one a caller cannot forge.
+
+## The Postgres connection
+
+`store_postgres.py` holds one connection, shared by every request behind `_lock`.
+Whoever waits on the database makes everybody wait.
+
+- **The host may close it between two requests.** Neon does after 5 idle minutes,
+  Cloud SQL when `DB_AUTOSLEEP` stops it. A connection idle for 20 s is checked
+  before use, on every host. Without that, the first visitor after a quiet spell
+  gets an error.
+- **Every wait has a limit** (`_LIMITS`): 5 s to connect, 3 s for a network that
+  has gone silent. With no limit on the second, a connection dropped without a
+  goodbye was still stuck two minutes later, with the whole site behind it.
+- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`,
+  on purpose: Cloud Run then keeps the previous revision serving, so a mistyped
+  `DATABASE_URL` cannot take the site down.
+- **Signed-out visitors never touch the database**, so an open tab cannot use up a
+  free plan's hours. `verify_db_power.py` checks it. A new public route that reads
+  the database breaks that.
+- **`psycopg2.ProgrammingError` on connect quotes the whole address, password
+  included.** Never log or print it.
 
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 
@@ -1125,7 +1213,5 @@ below is inert otherwise, and `store.py` (SQLite) is untouched.
 - **Activity marker**: `meta.last_active`, written inside normal transactions
   at most once a minute. `idle_probe()` reads it without writing, so the check
   never counts as activity.
-- **One shared connection** is re-validated after 20 s idle and dropped when
-  the server has gone, so a stop/start never leaves a dead socket behind.
 - **Undo, any time:** set the instance's activation policy back to `ALWAYS`
   (console: Cloud SQL -> argus-db -> Start), then unset `DB_AUTOSLEEP`.

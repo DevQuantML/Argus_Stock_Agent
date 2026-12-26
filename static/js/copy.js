@@ -2,14 +2,14 @@
 
 /* copy.js — the standing disclosures, defined once.
 
-   These three strings appear in several places each: the landing, the welcome
+   These strings appear in several places each: the landing, the welcome
    block, the guest banner, and under every piece of AI-generated research.
    Written inline at each site they drift — one placement gets softened, another
    gets edited for length, and the wording that a reader relies on stops being
    the wording that was agreed. There is exactly one definition of each, and
    every renderer imports it.
 
-   All three are rendered with textContent, never innerHTML. */
+   All are rendered with textContent, never innerHTML. */
 
 /* Shown wherever a reader could mistake this tool's output for advice:
    the landing, the visitor/guest welcome, and after every research module,
@@ -21,14 +21,31 @@ export const DISCLAIMER =
   + 'Make your own decisions and consult a licensed financial professional before acting.';
 
 /* Sits directly under the email field, before the submit button — not behind a
-   link, and not after the fact. It describes what actually happens: the row
-   lands in one SQLite file on the operator's own machine and is read by nobody
-   else. */
+   link, and not after the fact. Keep it true: api_access_request stores the row
+   and, when Telegram is set up, sends it to the owner's phone. */
 export const PRIVACY_NOTE =
-  'Your email is stored only in the owner\'s private database on their own '
-  + 'server, and is used for one thing: deciding whether to issue you a key. '
-  + 'It is never sold, shared, or sent to any third party, and no automated '
-  + 'email is ever sent. Ask the owner to delete it at any time.';
+  'Your email and note go to this terminal\'s owner, who uses them for one thing: '
+  + 'deciding whether to give you access. They are kept in this server\'s database '
+  + 'and may also reach the owner as a Telegram message. They are never sold, and '
+  + 'no automated email is ever sent. Ask the owner to delete them at any time.';
+
+/* What signing in means for a customer's data. Shown before they sign in and
+   again under PROFILE. If a new kind of data is stored, or sent anywhere new,
+   it has to be added here. */
+export const ACCOUNT_PRIVACY = [
+  'Google tells this site your name, email address and an account ID. It does not '
+  + 'share your password, and this site cannot read anything in your Google account.',
+  'Your holdings, watchlist, profile and saved research are kept in this server\'s '
+  + 'database, separate from everyone else\'s. No screen shows them to anyone but '
+  + 'you. Whoever runs the server could still read the database directly.',
+  'The owner sees your name, email and when you last signed in, and may get your '
+  + 'email in a Telegram message when you first ask for access.',
+  'When you run AI research, the ticker, your question and your holdings and '
+  + 'watchlist are sent to the AI provider whose key you use. That key stays in '
+  + 'this browser tab and is never saved.',
+  'DELETE MY ACCOUNT, under PROFILE, erases all of this straight away. Copies in '
+  + 'the server\'s database backups go when those backups expire.',
+];
 
 /* What the numbers on screen actually are. Surfaced on the landing, in the
    guest welcome, and in the data modal. */

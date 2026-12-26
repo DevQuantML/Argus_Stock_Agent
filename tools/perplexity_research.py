@@ -31,7 +31,7 @@ from config import BRENT_LEVELS
 from tools.gemini_native import GeminiNativeClient
 from tools.oil_price import get_brent_signal
 from tools.quant import get_quant_metrics
-from tools.stock_data import get_price_and_fundamentals
+from tools.stock_data import _live_book, add_book_context, get_price_and_fundamentals
 from tools.validator import (
     _MAX_QUESTION_LEN,
     guard_tool_output,
@@ -363,8 +363,8 @@ def _get_local_bundle(ticker: str) -> tuple[dict, dict, dict, str]:
     The book never rides this cache. `context` is deliberately neutral — no
     position, no watchlist, no operator thesis (see _book_block()) — because
     one cached string is handed to every caller of this function, including
-    BYOK ones running on a stranger's provider key. A caller entitled to the
-    book appends _book_block(ticker) itself.
+    BYOK ones running on a stranger's provider key. Whatever the caller is
+    entitled to is appended afterwards — see _caller_book().
     """
     now = time.monotonic()
     hit = _local_cache.get(ticker)
@@ -513,8 +513,32 @@ Quant flags:
 {quant_block}"""
 
 
-def _book_block(ticker: str) -> str:
-    """The operator's own position/watchlist context for `ticker`, or "".
+# (positions, watchlist), both in store.positions()/store.watchlist() shape.
+Book = tuple[dict, dict]
+
+
+def _caller_book(override: tuple[str, str] | None, book: Book | None) -> Book:
+    """The one place that decides whose holdings a prompt may mention.
+
+      * `book` given — a signed-in customer's own book. Theirs to send.
+      * `override`, no `book` — an anonymous caller's own key: nothing.
+      * neither — the operator's provider, so the operator's book.
+
+    Every prompt builder takes the result as an argument and none of them
+    reads the store. That is what stops the leak this replaced from coming
+    back: _policy_prompt() used to call store.positions() itself, and listed
+    the operator's holdings to whoever was asking.
+    """
+    if book is not None:
+        return book
+    if override:
+        return {}, {}
+    import store  # local import — store imports config, this avoids a cycle
+    return store.positions(), store.watchlist()
+
+
+def _book_block(ticker: str, caller_book: Book) -> str:
+    """The caller's own position/watchlist context for `ticker`, or "".
 
     Split out of _build_context() after a live-verified disclosure bug: the
     context string is CACHED per ticker by _get_local_bundle() and reused by
@@ -533,14 +557,13 @@ def _book_block(ticker: str) -> str:
     calls store.positions() itself. Proven by capturing the actual prompt
     on an override call and finding a planted thesis string in it.
 
-    So the book now travels separately and is appended ONLY where the call
-    runs on the operator's own configured provider (`override` falsy). The
-    cache holds the neutral context, which makes the leak unrepresentable
-    rather than merely fixed at three call sites: a fourth caller added
-    later gets the safe string by default and has to opt in explicitly.
+    So the book now travels separately, as whatever _caller_book() says this
+    caller is entitled to. The cache holds the neutral context, which makes
+    the leak unrepresentable rather than merely fixed at three call sites: a
+    fourth caller added later gets the safe string by default and has to opt
+    in explicitly.
     """
-    import store  # local import — store imports config, this avoids a cycle
-    book, watching = store.positions(), store.watchlist()
+    book, watching = caller_book
 
     # Stored free-text fields are operator-authored and reach the provider
     # verbatim, so they go through sanitize_prompt_text() and arrive fenced.
@@ -706,9 +729,8 @@ Write the brief in this exact format:
 [Upcoming industry trends, announced collaborations and partnerships. Then a direct verdict: do this company's products and business model sit on the right side of where the market is going over the next 3 years? Be specific about which product lines are exposed and which are aligned.]"""
 
 
-def _policy_prompt(ticker: str, context: str, provider: str) -> str:
-    import store
-    portfolio = ", ".join(store.positions().keys()) or "none configured"
+def _policy_prompt(ticker: str, context: str, provider: str, holdings: list[str]) -> str:
+    portfolio = ", ".join(holdings) or "none configured"
 
     # Groq has no live web access, so filing claims would be invented. Force a
     # visible disclaimer rather than let fabricated dates read as fact.
@@ -952,7 +974,8 @@ _MODULE_TOKENS = {"report": 2500, "context": 1600, "policy": 1600, "patterns": 1
 
 
 def run_research_module(ticker: str, module: str, question: str | None = None,
-                         override: tuple[str, str] | None = None) -> dict:
+                         override: tuple[str, str] | None = None,
+                         book: Book | None = None) -> dict:
     """
     Run ONE research module. Used by the staged frontend pipeline so each stage
     renders as it lands and the run can be cancelled between stages.
@@ -963,6 +986,9 @@ def run_research_module(ticker: str, module: str, question: str | None = None,
     _get_provider()'s docstring. Used by the anonymous BYOK staged routes
     (api.py: GET /api/byok/{ticker}/{report,context,policy,patterns}) to run
     this exact function against a visitor's own key.
+
+    `book` is a signed-in customer's own (positions, watchlist) — see
+    _caller_book() for the rule on whose holdings may reach the prompt.
     """
     try:
         ticker = validate_ticker(ticker)
@@ -1011,17 +1037,15 @@ def run_research_module(ticker: str, module: str, question: str | None = None,
                 "reason": "no_provider", "cost_incurred": False, "ticker": ticker}
 
     _stock, _quant, _brent, context = _get_local_bundle(ticker)
-    # The operator's book only ever reaches the operator's own provider —
-    # see _book_block(). `override` means a caller-supplied key is paying.
-    if not override:
-        context += _book_block(ticker)
+    caller_book = _caller_book(override, book)
+    context += _book_block(ticker, caller_book)
 
     if module == "report":
         prompt = _research_prompt(ticker, context, question)
     elif module == "context":
         prompt = _context_prompt(ticker, context)
     elif module == "policy":
-        prompt = _policy_prompt(ticker, context, provider)
+        prompt = _policy_prompt(ticker, context, provider, list(caller_book[0]))
     else:
         prompt = _patterns_prompt(ticker, context)
 
@@ -1056,15 +1080,16 @@ def run_research_module(ticker: str, module: str, question: str | None = None,
     }
 
 
-def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None = None) -> dict:
+def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None = None,
+                  book: Book | None = None) -> dict:
     """
     Stitch the module outputs into one BUY/SELL/HOLD verdict, then run the
     bull/bear debate off the main report.
 
     Always returns a dict — never raises.
 
-    `override` — see run_research_module()'s docstring; same BYOK path,
-    final stage.
+    `override` and `book` — see run_research_module()'s docstring; same
+    paths, final stage.
     """
     try:
         ticker = validate_ticker(ticker)
@@ -1079,9 +1104,7 @@ def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None =
                 "reason": "no_provider", "cost_incurred": False, "ticker": ticker}
 
     _stock, quant, _brent, context = _get_local_bundle(ticker)
-    # Same rule as run_research_module above — see _book_block().
-    if not override:
-        context += _book_block(ticker)
+    context += _book_block(ticker, _caller_book(override, book))
 
     logger.info("run_synthesis: stitching %d modules for %s",
                 len([v for v in modules.values() if v]), ticker)
@@ -1190,28 +1213,12 @@ def run_perplexity_research(ticker: str, question: str | None = None,
     logger.info("run_perplexity_research: gathering local data for %s (provider=%s)", ticker, provider)
     stock, quant, brent, context = _get_local_bundle(ticker)
 
-    # get_price_and_fundamentals() injects the operator's real position
-    # whenever the ticker matches a live holding — correct for the owner's
-    # OWN authenticated call (no override), the exact bug already fixed once
-    # for run_demo()'s public /api/demo/{ticker}. `override` truthy means
-    # this call is funded by a caller-supplied key, not the owner's own
-    # configured provider — the anonymous one-shot BYOK route
-    # (GET /api/byok/{ticker}) reaches this with NO session at all, so
-    # without this strip, any caller who could guess a ticker the operator
-    # holds got back real shares, cost basis, thesis text and stop-loss —
-    # live-verified against a real deploy, not caught by review. Model
-    # Court also passes override (it is BYOK too, just session-gated), so an
-    # authenticated owner loses their own position context there as well —
-    # an accepted, minor UX cost for one invariant ("BYOK-funded research
-    # never carries book context") rather than two different rules for two
-    # different override callers.
-    if override:
-        stock = {k: v for k, v in stock.items() if k not in ("my_position", "watchlist")}
-    else:
-        # The prompt half of the same rule. Stripping `stock` above only ever
-        # cleaned the JSON RESPONSE; the book was still reaching the provider
-        # inside `context` until _book_block() split it out. See its docstring.
-        context += _book_block(ticker)
+    # The shared bundle carries nobody's book. Only the operator's own run
+    # (no `override`) gets theirs, in the returned `stock` and in the prompt;
+    # a run on a caller-supplied key gets neither.
+    if not override:
+        stock = add_book_context(stock, *_live_book())
+        context += _book_block(ticker, _caller_book(override, None))
 
     # ── Step 5: Main research ──────────────────────────────────────────────
     logger.info("run_perplexity_research: calling %s/%s for %s", provider, main_model, ticker)
@@ -1582,13 +1589,6 @@ def run_demo(ticker: str) -> dict:
     # Shares the cached bundle with the research modules, so the price shown in
     # the UI and the price the LLM reasons about are the same snapshot.
     stock, quant, brent, _context = _get_local_bundle(ticker)
-
-    # /api/demo is public and unauthenticated — get_price_and_fundamentals()
-    # is shared with the authenticated portfolio/research paths and injects
-    # real position/watchlist context whenever the ticker matches a live
-    # holding. Strip it here so the public demo never carries the operator's
-    # book, regardless of which ticker a caller asks for.
-    stock = {k: v for k, v in stock.items() if k not in ("my_position", "watchlist")}
 
     return {
         "ticker":    ticker,

@@ -56,9 +56,9 @@ function buildSteps(tier) {
           + 'when the gate reads CLOSED, the framework says hold rather than buy.' },
   ];
 
-  const middle = tier === 'owner'
+  const middle = tier === 'owner' || tier === 'user'
     ? { target: '#blk-watch', title: 'YOUR BOOK',
-        body: 'Every holding and watchlist name. Click a row to research it; '
+        body: 'Your holdings and watchlist. Click a row to research it; '
             + 'Alt-click, or press `i`, opens the inspector with cost basis and stops.' }
     : { target: '#out', title: 'RESEARCH PANE',
         body: 'Valuation, quality metrics and the price chart land here for any ticker '
@@ -82,6 +82,11 @@ function lastStepCopy(tier) {
       return { title: 'COST CONTROL',
                body: 'Free tools cost nothing, ever. Paid AI research is gated by this chip '
                    + 'and always shows a dollar estimate for your confirmation first.' };
+    case 'user':
+      return { title: 'YOUR ACCOUNT',
+               body: 'Your holdings, watchlist and saved research are private to you — edit '
+                   + 'them under PROFILE. Free tools cost nothing. AI research runs on your '
+                   + 'own AI key, which you add in CONFIG.' };
     default:
       return { title: 'FREE MODE',
                body: 'You are browsing without a key: all the free tools, none of the paid '

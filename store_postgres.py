@@ -52,6 +52,7 @@ from datetime import date, datetime, timedelta, timezone
 import psycopg2
 import psycopg2.extras
 
+import accounts
 import db_power
 from config import MY_PORTFOLIO, WATCHLIST
 from db_power import DatabaseUnavailable
@@ -160,7 +161,8 @@ CREATE TABLE IF NOT EXISTS access_requests (
     status     TEXT NOT NULL DEFAULT 'pending'
                CHECK (status IN ('pending','approved','denied')),
     created_at TEXT NOT NULL,
-    decided_at TEXT
+    decided_at TEXT,
+    via        TEXT NOT NULL DEFAULT 'form'   -- see store.py
 );
 CREATE TABLE IF NOT EXISTS outlook (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -196,15 +198,51 @@ _now = lambda: datetime.now(timezone.utc).isoformat()
 
 
 # ── Connection lifecycle ──────────────────────────────────────────────────
-# Everything below is inert unless db_power.enabled() (DB_AUTOSLEEP=1): the
-# default behaviour — one connection, raw psycopg2 errors — is unchanged.
+# One connection, shared by every request and guarded by _lock. The server can
+# go away between two requests: Neon closes the connection when it puts an
+# unused database to sleep, after 5 minutes, and Cloud SQL does when
+# DB_AUTOSLEEP stops it. So a connection that has been idle for a while is
+# checked before it is used, on every host.
+#
+# What DB_AUTOSLEEP alone changes: a database that cannot be reached raises
+# DatabaseUnavailable, which the browser retries, and activity is recorded.
 
 _last_ok = 0.0        # monotonic time _conn was last confirmed usable
 _last_touch = 0.0     # monotonic time the last_active marker was last written
 _seed_done = False    # config seed data applied on THIS process's first connect
 _PING_AFTER = 20.0    # re-check a connection that has been idle this long
 _TOUCH_EVERY = 60.0   # write the last_active marker at most this often
-_CONNECT_TIMEOUT = 5  # seconds — only applied in DB_AUTOSLEEP mode
+
+# Whoever waits here holds _lock, and so does everyone behind them.
+_LIMITS = {
+    "connect_timeout": 5,        # seconds
+    # Milliseconds without an answer before a connection counts as dead. Without
+    # it, one that was dropped in silence (no goodbye from the other side) holds
+    # a request for about 15 minutes. Has no effect on a Unix socket.
+    "tcp_user_timeout": 3000,
+}
+
+
+def _open():
+    """A new connection. Tried twice, because Neon can refuse one while it is
+    waking the database. Once in DB_AUTOSLEEP mode: there a failure means
+    "stopped", and asking Cloud SQL to start it comes next."""
+    attempts = 1 if db_power.enabled() else 2
+    while True:
+        attempts -= 1
+        try:
+            return psycopg2.connect(
+                DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor, **_LIMITS
+            )
+        except psycopg2.OperationalError:
+            if not attempts:
+                raise
+            time.sleep(0.5)
+        except psycopg2.ProgrammingError:
+            # psycopg2 quotes the whole address here, password included, and
+            # api.py writes a failed start-up to the log.
+            raise RuntimeError("DATABASE_URL is not a valid Postgres address "
+                               "(postgresql://...)") from None
 
 
 def _reset_conn() -> None:
@@ -232,10 +270,10 @@ def _connect():
     if _conn is not None:
         if _conn.closed:
             _reset_conn()
-        elif db_power.enabled() and time.monotonic() - _last_ok > _PING_AFTER:
-            # A stopped-and-restarted database leaves this connection dead
+        elif time.monotonic() - _last_ok > _PING_AFTER:
+            # A database that slept or restarted leaves this connection dead
             # without Python noticing. One cheap round trip here means the
-            # first request after a wake reconnects instead of failing.
+            # first request afterwards reconnects instead of failing.
             try:
                 with _conn.cursor() as cur:
                     cur.execute("SELECT 1")
@@ -249,11 +287,8 @@ def _connect():
                 "this module should only ever be reached via the "
                 "sys.modules seam in api.py, which only fires when it is."
             )
-        kwargs = {"connect_timeout": _CONNECT_TIMEOUT} if db_power.enabled() else {}
         try:
-            conn = psycopg2.connect(
-                DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor, **kwargs
-            )
+            conn = _open()
         except psycopg2.OperationalError as exc:
             if db_power.enabled():
                 raise DatabaseUnavailable() from exc
@@ -261,7 +296,7 @@ def _connect():
         conn.autocommit = False
         try:
             with conn.cursor() as cur:
-                cur.execute(_SCHEMA)
+                cur.execute(_SCHEMA + accounts.SCHEMA)
                 # This file has no _migrate() — CREATE TABLE IF NOT EXISTS ships
                 # every table in its final shape on a fresh database, per this
                 # module's own docstring. But guest_keys.role is a column added
@@ -278,6 +313,8 @@ def _connect():
                 # later in the DDL.
                 cur.execute("ALTER TABLE guest_keys ADD COLUMN IF NOT EXISTS "
                             "role TEXT NOT NULL DEFAULT 'guest'")
+                cur.execute("ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS "
+                            "via TEXT NOT NULL DEFAULT 'form'")
                 cur.execute("SAVEPOINT add_role_check")
                 try:
                     cur.execute("ALTER TABLE guest_keys ADD CONSTRAINT "
@@ -423,6 +460,19 @@ def _exec(sql: str, args: tuple = ()) -> None:
     with _txn() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, args)
+
+
+@contextmanager
+def txn():
+    """Same contract as store.txn(). accounts.py writes portable SQL with `?`
+    placeholders and no literal `%`; this is where they become psycopg2's."""
+    with _txn() as conn:
+        with conn.cursor() as cur:
+            def run(sql: str, args: tuple = ()):
+                cur.execute(sql.replace("?", "%s"), args)
+                return (cur.fetchall() if cur.description else []), cur.rowcount
+
+            yield run
 
 
 def _loads(s: str, fallback):
@@ -1032,7 +1082,8 @@ _MAX_PENDING = 200
 _MAX_REQUESTS = 1000
 
 
-def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, bool]:
+def create_access_request(email: str, email_norm: str, note: str,
+                          via: str = "form") -> tuple[str, bool]:
     with _txn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'")
@@ -1047,11 +1098,13 @@ def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, 
                 return "closed", False
 
             cur.execute(
-                """INSERT INTO access_requests (email, email_norm, note, status, created_at)
-                   VALUES (%s,%s,%s, 'pending', %s)
-                   ON CONFLICT (email_norm) DO UPDATE SET note = excluded.note
+                """INSERT INTO access_requests (email, email_norm, note, status, created_at, via)
+                   VALUES (%s,%s,%s, 'pending', %s,%s)
+                   ON CONFLICT (email_norm) DO UPDATE SET
+                     note = CASE WHEN excluded.via = 'google' THEN access_requests.note ELSE excluded.note END,
+                     via  = CASE WHEN excluded.via = 'google' THEN 'google' ELSE access_requests.via END
                      WHERE access_requests.status = 'pending'""",
-                (email[:254], email_norm, (note or "")[:280], _now()),
+                (email[:254], email_norm, (note or "")[:280], _now(), via),
             )
             return "ok", is_new
 

@@ -24,6 +24,8 @@ What this guards (every item is a way the sleep feature could take ARGUS down):
     gets a retryable 503 with X-Argus-DB: waking — not a 500.
   - A connection killed by a database stop/restart is replaced, not reused.
   - The idle probe never counts itself as activity.
+  - Neither does a visitor who is not signed in: their page never touches the
+    database, so an open tab cannot keep it awake.
   - The first connection after a late start still seeds the schema.
 
 Run:  python scripts/verify_db_power.py
@@ -341,6 +343,21 @@ else:
     r = client.get("/health")
     check("/health never needs the database (platform probes cannot wake it)",
           r.status_code, 200)
+
+    # A page left open all day must not keep the database awake, or a free
+    # plan's hours run out. The page asks for these with nobody signed in, and
+    # for /api/brent again every five minutes.
+    touched, real_connect = [], sp._connect
+    sp._connect = lambda: touched.append(1) or real_connect()
+    api.get_brent_signal = lambda: {"price": 70.0}
+    visitor = TestClient(api.app)
+    codes = [visitor.get(p).status_code
+             for p in ("/", "/health", "/api/meta", "/api/session", "/api/brent")]
+    check("a signed-out visitor's page loads", codes, [200] * 5)
+    check("...without touching the database", len(touched), 0)
+    visitor.get("/api/session", cookies={api.SESSION_COOKIE: "not-a-real-token"})
+    check("...and the count does notice a sign-in", len(touched) > 0, True)
+    sp._connect = real_connect
 
     sp.DATABASE_URL = URL
     with sp._lock:

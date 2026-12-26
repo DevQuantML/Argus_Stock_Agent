@@ -1,8 +1,8 @@
 """
 tools/stock_data.py — Current price, fundamentals, and position context.
 
-Pulls from Yahoo Finance (free, no API key needed).
-Also injects portfolio context if the ticker is a current holding.
+Pulls from Yahoo Finance (free, no API key needed). Price data never carries
+anyone's holdings; add_book_context() attaches a caller's own, when asked.
 
 Hardening applied:
   Task 1 — validate_ticker() guards the ticker before any API call.
@@ -63,8 +63,11 @@ def _safe_float(value, default=None):
 
 def get_price_and_fundamentals(ticker: str) -> dict:
     """
-    Returns price, key valuation metrics, and portfolio context
-    for any ticker. The agent calls this as the first tool in most research tasks.
+    Returns price and key valuation metrics for any ticker. The agent calls
+    this as the first tool in most research tasks.
+
+    Public market data only. The result is cached and shared between callers,
+    so it must never name a holding — see add_book_context().
 
     Works for:
     - US tickers:   PLTR, MELI, NOW, CRM, ORCL, GE
@@ -146,55 +149,6 @@ def get_price_and_fundamentals(ticker: str) -> dict:
             "analyst_rating": info.get("recommendationKey"),
         }
 
-        # ── Inject portfolio context if we hold this stock ─────────────────
-        book, watching = _live_book()
-
-        if ticker in book:
-            pos = book[ticker]
-            avg_cost = _safe_float(pos.get("avg_cost"))
-
-            # 2dp, matching api.py's analytics routes exactly. At 1dp this
-            # returned 64.1 for a position api.py reported as 64.14, and the
-            # frontend renders both to two places — so the same holding showed
-            # "+64.10%" in the watchlist and "+64.14%" in the holdings table on
-            # one screen. Two roundings of one quantity is one too many.
-            current_pnl = None
-            if price is not None and avg_cost is not None and avg_cost != 0:
-                current_pnl = round(((price - avg_cost) / avg_cost) * 100, 2)
-
-            stop_loss = _safe_float(pos.get("stop_loss"))
-            trim_at   = _safe_float(pos.get("trim_at"))
-
-            distance_to_stop = None
-            if price is not None and stop_loss is not None and price != 0:
-                distance_to_stop = round(((price - stop_loss) / price) * 100, 2)
-
-            distance_to_trim = None
-            if price is not None and trim_at is not None and price != 0:
-                distance_to_trim = round(((trim_at - price) / price) * 100, 2)
-
-            result["my_position"] = {
-                "shares":             pos.get("shares"),
-                "avg_cost":           avg_cost,
-                "unrealized_pnl_pct": current_pnl,
-                "tranches":           pos.get("tranches"),
-                "thesis":             pos.get("thesis"),
-                "stop_loss":          stop_loss,
-                "trim_at":            trim_at,
-                "distance_to_stop":   distance_to_stop,
-                "distance_to_trim":   distance_to_trim,
-            }
-
-        # ── Inject watchlist context if applicable ─────────────────────────
-        elif ticker in watching:
-            watch = watching[ticker]
-            result["watchlist"] = {
-                "tranches":    watch.get("tranches"),
-                "thesis":      watch.get("thesis"),
-                "brent_gated": watch.get("brent_gated"),
-                "note": "Not yet a position — monitoring for entry at tranche levels.",
-            }
-
         return result
 
     except Exception as exc:  # noqa: BLE001
@@ -210,6 +164,66 @@ def get_price_and_fundamentals(ticker: str) -> dict:
                 "Try adding .NS for NSE or .BO for BSE suffix."
             ),
         }
+
+
+def add_book_context(stock: dict, positions: dict, watchlist: dict) -> dict:
+    """A copy of `stock` with the caller's own holding or watchlist entry added.
+
+    `positions` and `watchlist` are whichever book the caller is entitled to.
+    A copy, because `stock` may be the cached dict every other caller also gets.
+    """
+    result = dict(stock)
+    ticker = result.get("ticker")
+    if "error" in result:
+        return result
+    price = result.get("price")
+
+    if ticker in positions:
+        pos = positions[ticker]
+        avg_cost = _safe_float(pos.get("avg_cost"))
+
+        # 2dp, matching api.py's analytics routes exactly. At 1dp this
+        # returned 64.1 for a position api.py reported as 64.14, and the
+        # frontend renders both to two places — so the same holding showed
+        # "+64.10%" in the watchlist and "+64.14%" in the holdings table on
+        # one screen. Two roundings of one quantity is one too many.
+        current_pnl = None
+        if price is not None and avg_cost is not None and avg_cost != 0:
+            current_pnl = round(((price - avg_cost) / avg_cost) * 100, 2)
+
+        stop_loss = _safe_float(pos.get("stop_loss"))
+        trim_at   = _safe_float(pos.get("trim_at"))
+
+        distance_to_stop = None
+        if price is not None and stop_loss is not None and price != 0:
+            distance_to_stop = round(((price - stop_loss) / price) * 100, 2)
+
+        distance_to_trim = None
+        if price is not None and trim_at is not None and price != 0:
+            distance_to_trim = round(((trim_at - price) / price) * 100, 2)
+
+        result["my_position"] = {
+            "shares":             pos.get("shares"),
+            "avg_cost":           avg_cost,
+            "unrealized_pnl_pct": current_pnl,
+            "tranches":           pos.get("tranches"),
+            "thesis":             pos.get("thesis"),
+            "stop_loss":          stop_loss,
+            "trim_at":            trim_at,
+            "distance_to_stop":   distance_to_stop,
+            "distance_to_trim":   distance_to_trim,
+        }
+
+    elif ticker in watchlist:
+        watch = watchlist[ticker]
+        result["watchlist"] = {
+            "tranches":    watch.get("tranches"),
+            "thesis":      watch.get("thesis"),
+            "brent_gated": watch.get("brent_gated"),
+            "note": "Not yet a position — monitoring for entry at tranche levels.",
+        }
+
+    return result
 
 
 # ── Price history (for frontend charts) ───────────────────────────────────

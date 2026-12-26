@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=45';
-import { renderMarkdown, escapeHtml } from './md.js?v=45';
-import * as ui from './ui.js?v=45';
-import * as prefs from './theme.js?v=45';
-import { DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=45';
+import * as api from './api.js?v=46';
+import { renderMarkdown, escapeHtml } from './md.js?v=46';
+import * as ui from './ui.js?v=46';
+import * as prefs from './theme.js?v=46';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=46';
 
 const $ = ui.$;
 const el = ui.el;
@@ -193,7 +193,23 @@ function startByokTour(seg) {
   paint();
 }
 
-export function showLanding({ mode = 'landing', onUnlocked, onVisitor, onSelfKey } = {}) {
+/* How a trip to Google ended, from the ?signin=… the server sends people back
+   with. No entry for success: that lands in the terminal. */
+export const SIGNIN_NOTES = {
+  pending:     'Your Google account is confirmed and the owner has been asked to let you in. '
+             + 'Nothing is emailed automatically, so come back and sign in again later. '
+             + 'The free tools below work right now.',
+  suspended:   'This account has been suspended. Contact the owner if that looks wrong.',
+  cancelled:   'Sign-in was cancelled. Nothing was changed.',
+  failed:      'Google sign-in did not go through. Please try again.',
+  waking:      'ARGUS was asleep and is starting up. This can take a few minutes — then sign in again.',
+  busy:        'Too many sign-in attempts from this connection. Wait five minutes and try again.',
+  closed:      'New accounts are full at the moment. The free tools below still work.',
+  unavailable: 'Google sign-in is not set up on this server.',
+  expired:     'Your session has ended. Sign in again to continue.',
+};
+
+export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisitor, onSelfKey } = {}) {
   const host = $('gate');
   let cur = mode;
 
@@ -201,7 +217,7 @@ export function showLanding({ mode = 'landing', onUnlocked, onVisitor, onSelfKey
      field. Only the WORD 'owner' is remembered — never a secret. Without this
      the person who uses this terminal daily pays a click and a context switch
      on every single visit to accommodate first-time visitors. */
-  if (cur === 'landing') {
+  if (cur === 'landing' && !notice) {
     try {
       if (localStorage.getItem(LAST_TIER_KEY) === 'owner') cur = 'unlock';
     } catch { /* private mode — just show the landing */ }
@@ -215,6 +231,7 @@ export function showLanding({ mode = 'landing', onUnlocked, onVisitor, onSelfKey
          ${cur === 'landing' ? paneLanding()
            : cur === 'request' ? paneRequest()
            : cur === 'byok'    ? paneByok()
+           : cur === 'privacy' ? panePrivacy()
            : paneUnlock()}
        </div>`;
     wire();
@@ -223,17 +240,28 @@ export function showLanding({ mode = 'landing', onUnlocked, onVisitor, onSelfKey
   /* Order is deliberate. For the audience of this screen — someone who arrived
      with no key — the free path is the only one that works right now, so it is
      the primary action. "I have a key" is last because almost nobody does. */
+  const google = api.auth.google;
   const paneLanding = () => `
     <div class="gate-hd">ARGUS://TERMINAL</div>
+    ${notice ? '<p class="ld-note" id="ld-note" role="status"></p>' : ''}
     <p class="ld-pitch">Free live valuation, price history and a macro gate for any
-      listed company. Deeper AI research runs on the owner's account and needs a key.</p>
+      listed company. ${google
+        ? 'Sign in to keep your own portfolio, watchlist and research.'
+        : "Deeper AI research runs on the owner's account and needs a key."}</p>
     <div class="ld-actions">
-      <button id="ld-free" class="btn" type="button">CONTINUE WITHOUT A KEY ▸</button>
-      <button id="ld-request" class="btn-g" type="button">REQUEST ACCESS</button>
+      ${google ? `${ui.googleButton()}
+      <button id="ld-privacy" class="ld-link" type="button">What is stored when I sign in?</button>` : ''}
+      <button id="ld-free" class="${google ? 'btn-g' : 'btn'}" type="button">CONTINUE WITHOUT ${google ? 'AN ACCOUNT' : 'A KEY'} ▸</button>
+      ${google ? '' : '<button id="ld-request" class="btn-g" type="button">REQUEST ACCESS</button>'}
       <button id="ld-byok" class="btn-g" type="button">BRING YOUR OWN KEY</button>
       <button id="ld-unlock" class="btn-g" type="button">I HAVE A KEY</button>
     </div>
     <p class="ld-disc" id="ld-disc"></p>`;
+
+  const panePrivacy = () => `
+    <div class="gate-hd">ARGUS://YOUR DATA</div>
+    <ul class="ld-list" id="ld-data"></ul>
+    <button id="ld-back" class="btn-g ld-back" type="button">◂ BACK</button>`;
 
   /* A visitor's own Groq, Gemini, or Perplexity key — never the owner's
      book, never a session, never stored anywhere on this end. May be off on
@@ -329,6 +357,9 @@ export function showLanding({ mode = 'landing', onUnlocked, onVisitor, onSelfKey
     // textContent for every standing disclosure — one definition in copy.js.
     const disc = $('ld-disc'); if (disc) disc.textContent = DISCLAIMER;
     const priv = $('rq-priv'); if (priv) priv.textContent = PRIVACY_NOTE;
+    const note = $('ld-note'); if (note) note.textContent = notice;
+    const data = $('ld-data'); if (data) data.append(...ACCOUNT_PRIVACY.map(t => el('li', null, t)));
+    $('ld-privacy')?.addEventListener('click', () => go('privacy'));
 
     $('ld-request')?.addEventListener('click', () => go('request'));
     $('ld-unlock')?.addEventListener('click',  () => go('unlock'));
@@ -519,9 +550,16 @@ export function renderLockedView(host, { title = 'ARGUS://LOCKED', body = '', on
 
   const row = el('div', 'ld-actions');
   row.style.maxWidth = '360px';
-  const req = el('button', 'btn', 'REQUEST ACCESS');
-  req.type = 'button';
-  req.onclick = () => onRequest && onRequest();
+  let req;
+  if (api.auth.google) {
+    const t = document.createElement('template');
+    t.innerHTML = ui.googleButton();
+    req = t.content.firstChild;
+  } else {
+    req = el('button', 'btn', 'REQUEST ACCESS');
+    req.type = 'button';
+    req.onclick = () => onRequest && onRequest();
+  }
   const unl = el('button', 'btn-g', 'I HAVE A KEY');
   unl.type = 'button';
   unl.onclick = () => onUnlock && onUnlock();
@@ -545,7 +583,7 @@ const SECTORS    = ['AI / Defence', 'Enterprise Software', 'Semiconductors', 'Fi
 
 export function showOnboarding(positions, onDone) {
   const host = $('gate');
-  const state = { name: '', experience: 'intermediate', risk: 'balanced', horizon: '1to3y', sectors: [], dates: {} };
+  const state = { name: api.auth.user?.name || '', experience: 'intermediate', risk: 'balanced', horizon: '1to3y', sectors: [], dates: {} };
   const tickers = Object.keys(positions || {});
   let step = 0;
 
@@ -557,9 +595,9 @@ export function showOnboarding(positions, onDone) {
   const steps = [
     () => `
       <div class="ob-h">WHO IS THE ANALYST?</div>
-      <p class="hint" style="margin-bottom:14px">Used to address you in the terminal. Nothing leaves this machine.</p>
+      <p class="hint" style="margin-bottom:14px">Used to address you in the terminal.</p>
       <div class="fld"><div class="fld-l">Name</div>
-        <input id="ob-name" class="inp" autocomplete="off" placeholder="e.g. Ravi" value="${escapeHtml(state.name)}"/></div>`,
+        <input id="ob-name" class="inp" autocomplete="off" placeholder="e.g. Sam" value="${escapeHtml(state.name)}"/></div>`,
 
     () => `
       <div class="ob-h">HOW DO YOU INVEST?</div>
@@ -597,10 +635,14 @@ export function showOnboarding(positions, onDone) {
         Terminal tailored for <b>${escapeHtml(state.name || 'analyst')}</b> ·
         ${escapeHtml((HORIZON.find(h => h[0] === state.horizon) || [])[1] || '')} horizon ·
         ${escapeHtml((RISK.find(r => r[0] === state.risk) || [])[1] || '')} risk.<br><br>
-        Buy dates recorded for <b>${Object.values(state.dates).filter(Boolean).length}</b>
-        of ${tickers.length} holdings.<br><br>
+        ${tickers.length
+          ? `Buy dates recorded for <b>${Object.values(state.dates).filter(Boolean).length}</b>
+             of ${tickers.length} holdings.`
+          : 'Your book starts empty. Add holdings under <code>profile</code>, or type '
+            + '<code>add AAPL</code> to follow a ticker.'}<br><br>
         You can change all of this later under <code>profile</code>.</p>`,
   ];
+  if (!tickers.length) steps.splice(2, 1);     // nothing bought yet, so no dates to ask for
 
   const render = () => {
     host.className = 'gate on';
@@ -698,7 +740,9 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   loading.remove();
 
   if (!d.totals) {
-    host.appendChild(el('div', 'dim', d.xirr_note || 'No positions configured.'));
+    host.appendChild(el('div', 'dim', tier === 'user'
+      ? 'No holdings yet. Add what you own under PROFILE to see value, profit and loss, and return here.'
+      : d.xirr_note || 'No positions configured.'));
     return;
   }
 
@@ -776,6 +820,8 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   if (dead.length) {
     host.appendChild(el('div', 'pf-note', `No live price for ${dead.map(p => p.ticker).join(', ')}.`));
   }
+
+  if (tier === 'user') return;      // the outlook is a paid run on the owner's key
 
   // Outlook
   host.appendChild(el('div', 'r-head', '3–5 YEAR OUTLOOK · ANALYST CONSENSUS'));
@@ -871,7 +917,7 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
      cannot work — every save button here would fail, and an interface that
      invites an action it will then refuse is worse than one that does not
      offer it. Appearance settings stay live: those are localStorage, theirs. */
-  const ro = tier !== 'owner';
+  const ro = tier !== 'owner' && tier !== 'user';
   if (ro) {
     const banner = el('p', 'hint');
     banner.style.cssText = 'margin:6px 0 4px;line-height:1.8';
@@ -1008,7 +1054,10 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
   out.type = 'button';
   out.style.marginTop = '10px';
   out.onclick = async () => {
+    const mine = api.auth.isUser();
     const done = await api.auth.signOut();
+    // Start over, so nothing of theirs stays on a screen someone else may use.
+    if (mine && done) { location.replace('/'); return; }
     ui.renderKeyState('visitor', null);
     ui.toast(done ? 'Signed out. Paid research is locked until you unlock again.'
                   : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
@@ -1017,7 +1066,30 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
   };
   host.appendChild(out);
 
+  if (tier === 'user') renderAccount(host);
   if (tier === 'owner') await renderAdmin(host);
+}
+
+/* A customer's own account: what is kept about them, and how to erase it. */
+function renderAccount(host) {
+  host.appendChild(el('div', 'r-head', 'YOUR ACCOUNT'));
+  host.appendChild(el('p', 'hint', `Signed in with Google as ${api.auth.user?.email || 'you'}.`));
+  const list = el('ul', 'ld-list');
+  list.append(...ACCOUNT_PRIVACY.map(t => el('li', null, t)));
+  host.appendChild(list);
+
+  const del = el('button', 'btn-danger', 'DELETE MY ACCOUNT');
+  del.type = 'button';
+  del.onclick = async () => {
+    const sure = await ui.confirmAction('DELETE MY ACCOUNT',
+      'Erases your holdings, watchlist, profile and saved research straight away. This cannot be '
+      + 'undone. To come back you would sign in again and may need the owner\'s approval.',
+      'DELETE EVERYTHING');
+    if (!sure) return;
+    try { await api.deleteAccount(); location.replace('/'); }
+    catch (err) { ui.toast(`Your account was not deleted: ${err.message}`, 'error', 9000); }
+  };
+  host.appendChild(del);
 }
 
 /* ── Owner administration ─────────────────────────────────────────────────
@@ -1036,6 +1108,10 @@ async function renderAdmin(host) {
   const reqBox = el('div');
   reqBox.id = 'adm-req';
   host.appendChild(reqBox);
+
+  host.appendChild(el('div', 'r-head', 'ACCESS://ACCOUNTS'));
+  const accBox = el('div');
+  host.appendChild(accBox);
 
   host.appendChild(el('div', 'r-head', 'ACCESS://GUEST KEYS'));
   const keyBox = el('div');
@@ -1069,8 +1145,47 @@ async function renderAdmin(host) {
   host.appendChild(panic);
 
   await paintRequests(reqBox);
+  await paintAccounts(accBox);
   await paintKeys(keyBox);
   await paintHrKey(hrBox);
+}
+
+/* People who signed in with Google. Names and emails are theirs to choose, so
+   they are written as text like everything else here. */
+async function paintAccounts(box) {
+  box.innerHTML = '';
+  let data;
+  try { data = await api.adminAccounts(); }
+  catch (err) { box.appendChild(el('div', 'adm-empty', err.message)); return; }
+
+  box.appendChild(el('p', 'hint', !data.google
+    ? 'Google sign-in is not set up on this server. docs/ACCOUNTS.md has the steps.'
+    : data.open
+    ? 'Open sign-up: anyone with a Google account can join, except people you denied.'
+    : 'Only people you approve above can sign in.'));
+  if (!data.accounts.length) { box.appendChild(el('div', 'adm-empty', 'No accounts yet.')); return; }
+
+  const tab = el('div', 'ed-tab');
+  tab.appendChild(rowHead(['EMAIL', 'NAME', 'LAST SIGNED IN', '']));
+  tab.firstChild.classList.add('ac');
+  for (const a of data.accounts) {
+    const row = el('div', `ed-row ac${a.suspended ? ' gk-dead' : ''}`);
+    row.appendChild(el('span', 'ed-t', a.email));
+    row.appendChild(el('span', 'rq-note', a.name || '—'));
+    row.appendChild(el('span', 'rq-note', a.suspended ? 'suspended' : (a.last_login_at || '').slice(0, 10)));
+    const btn = el('button', a.suspended ? 'btn-g' : 'btn-danger', a.suspended ? 'RESTORE' : 'SUSPEND');
+    btn.type = 'button';
+    btn.onclick = async () => {
+      if (!a.suspended && !await ui.confirmAction('SUSPEND ACCOUNT',
+        `Signs ${a.email} out everywhere and stops them signing in. Their data is kept, and you `
+        + 'can restore them here.', 'SUSPEND')) return;
+      try { await api.adminAccount(a.id, a.suspended ? 'restore' : 'suspend'); await paintAccounts(box); }
+      catch (err) { ui.toast(err.message, 'error'); }
+    };
+    row.appendChild(btn);
+    tab.appendChild(row);
+  }
+  box.appendChild(tab);
 }
 
 /* The HR preview key card. Unlike a guest key (minted once, revealed once,
@@ -1171,6 +1286,11 @@ async function paintHrKey(box) {
 async function approveAndReveal(r, box, { repaintRequests }) {
   try {
     const res = await api.adminApprove(r.id);
+    if (!res.guest_key) {            // came through Google: signs in with that, no key
+      ui.toast(`${r.email} can sign in with Google now. They are not told automatically.`, 'success', 8000);
+      await paintRequests(box);
+      return;
+    }
     ui.showKeyReveal({ email: r.email, key: res.guest_key,
                        expiresAt: (res.expires_at || '').slice(0, 16).replace('T', ' ') });
     if (repaintRequests) await paintRequests(box);
@@ -1194,13 +1314,14 @@ async function paintRequests(box) {
     if (r.status !== 'pending') row.classList.add('gk-dead');
 
     row.appendChild(el('span', 'ed-t', r.email));            // untrusted → text
-    row.appendChild(el('span', 'rq-note', (r.note || '—')));  // untrusted → text
+    row.appendChild(el('span', 'rq-note',                      // untrusted → text
+      [r.via === 'google' && 'Signed in with Google', r.note].filter(Boolean).join(' · ') || '—'));
     row.appendChild(el('span', `rq-st ${r.status}`, r.status.toUpperCase()));
 
     const acts = el('div', 'ed-a');
     if (r.status === 'pending') {
       const ok = el('button', 'btn-g', '✓');
-      ok.type = 'button'; ok.title = `Approve ${r.email} and mint a key`;
+      ok.type = 'button'; ok.title = r.via === 'google' ? `Let ${r.email} sign in` : `Approve ${r.email} and mint a key`;
       // The reveal inside is the only moment this key exists in readable form.
       ok.onclick = () => approveAndReveal(r, box, { repaintRequests: true });
       const no = el('button', 'btn-danger', '✕');
@@ -1225,7 +1346,7 @@ async function paintRequests(box) {
         catch (err) { ui.toast(err.message, 'error'); }
       };
       acts.appendChild(re);
-    } else {
+    } else if (r.via !== 'google') {
       const again = el('button', 'btn-g', '+KEY');
       again.type = 'button'; again.title = `Issue ${r.email} a fresh key`;
       again.onclick = () => approveAndReveal(r, box, { repaintRequests: false });

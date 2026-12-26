@@ -131,21 +131,38 @@ def run():
     # ── failed-auth backstop ──────────────────────────────────────────────
     os.environ["TRUST_PROXY"] = "1"
     importlib.reload(api)
-    peer = "203.0.113.55"
-    check("budget not exhausted at start", api._auth_failures_exceeded(peer), False)
-    for _ in range(api._AUTH_FAIL_MAX):
-        api._record_auth_failure(peer)
+    def caller(ip, peer="203.0.113.55"):
+        return FakeRequest({"X-Forwarded-For": ip}, peer=peer)
+
+    def fail(request, times):
+        for _ in range(times):
+            api._record_auth_failure(request)
+
+    check("budget not exhausted at start", api._auth_failures_exceeded(caller("198.51.100.1")), False)
+    fail(caller("198.51.100.1"), api._AUTH_FAIL_MAX)
     check("budget exhausted after _AUTH_FAIL_MAX failures",
-          api._auth_failures_exceeded(peer), True)
-    check("a DIFFERENT peer is unaffected",
-          api._auth_failures_exceeded("203.0.113.56"), False)
+          api._auth_failures_exceeded(caller("198.51.100.1")), True)
+    # Behind a proxy every visitor has the same socket peer. Counting on that
+    # alone let one stranger's ten wrong keys shut the door on everybody.
+    check("another visitor through the same proxy is unaffected",
+          api._auth_failures_exceeded(caller("198.51.100.2")), False)
+    check("inventing earlier hops does not escape the budget",
+          api._auth_failures_exceeded(caller("1.1.1.1, 198.51.100.1")), True)
 
-    # The key property: spoofing X-Forwarded-For does not escape the backstop,
-    # because the counter is keyed on the socket peer.
-    spoofed = FakeRequest({"X-Forwarded-For": "1.1.1.1, 198.51.100.7"}, peer=peer)
-    check("spoofed header cannot escape the failed-auth backstop",
-          api._auth_failures_exceeded(api._socket_ip(spoofed)), True)
+    # The ceiling nobody can influence: it holds even when TRUST_PROXY is set
+    # too high and the "visitor" address is really the caller's own invention.
+    for n in range(api._AUTH_FAIL_MAX_SHARED - api._AUTH_FAIL_MAX):
+        fail(caller(f"10.0.{n}.1"), 1)
+    check("a fresh address cannot escape the shared ceiling",
+          api._auth_failures_exceeded(caller("198.51.100.3")), True)
+    check("a different proxy is unaffected",
+          api._auth_failures_exceeded(caller("198.51.100.3", peer="203.0.113.56")), False)
 
+    os.environ["TRUST_PROXY"] = "0"
+    importlib.reload(api)
+    fail(caller("198.51.100.1"), api._AUTH_FAIL_MAX)
+    check("with no proxy declared, the socket alone counts and the header is ignored",
+          api._auth_failures_exceeded(caller("198.51.100.9")), True)
 
 run()
 

@@ -9,11 +9,11 @@
      2. Any string that originated from an LLM or from yfinance goes through
         textContent or renderMarkdown — never innerHTML with raw input. */
 
-import { renderMarkdown, escapeHtml } from './md.js?v=45';
-import { sparkline } from './chart.js?v=45';
-import * as prefs from './theme.js?v=45';
+import { renderMarkdown, escapeHtml } from './md.js?v=46';
+import { sparkline } from './chart.js?v=46';
+import * as prefs from './theme.js?v=46';
 import { HR_WELCOME_TITLE, HR_WELCOME_BODY, HR_FAREWELL_TITLE, HR_FAREWELL_BODY,
-         HR_FAREWELL_BUTTON } from './copy.js?v=45';
+         HR_FAREWELL_BUTTON } from './copy.js?v=46';
 
 export const $  = (id)  => document.getElementById(id);
 export const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -205,6 +205,14 @@ export function renderKeyState(tier, guest, hr) {
       n.title = `One full ${total}-stage AI deep dive on a single ticker of your `
               + 'choice. Everything else is free and unlimited.';
     }
+    return;
+  }
+
+  if (tier === 'user') {
+    n.textContent = 'SIGNED IN';
+    n.className = 'hdr-key on';
+    n.title = 'Your own portfolio, watchlist and research. AI research runs on your '
+            + 'own AI key — add it in CONFIG.';
     return;
   }
 
@@ -1553,12 +1561,42 @@ export function showDataModal(health, info) {
     </div>`);
 }
 
+/* A plain link, because signing in is a page visit: the page's own policy
+   (form-action 'none') would block a form. Wording, colours and logo follow
+   Google's branding rules for this button. */
+export function googleButton() {
+  return `<a class="btn-google" href="/auth/google/start"
+    ><img src="/static/google-g.svg" alt="" width="18" height="18"/>Continue with Google</a>`;
+}
+
 /* isOwner gates the AI Research field entirely — a guest session is
    `authenticated` too, but POST /api/settings/provider-key is require_owner
    and would 403 them. Hiding the field is the frontend half of that same
    boundary; the backend check is what actually enforces it. */
-export function showConfigModal(authenticated, isOwner, checks, onAction, onPref, onSetProviderKey) {
+export function showConfigModal(authenticated, isOwner, checks, onAction, onPref, onSetProviderKey,
+                                { user = null, google = false, selfKey = null, onSelfKey } = {}) {
   const c = checks || {};
+
+  /* A customer's own AI key: the same tab-memory-only rule as the first
+     screen's BRING YOUR OWN KEY, for someone who is already inside. */
+  const ownKeyField = user ? `
+      <div class="fld">
+        <div class="fld-l">Your AI key</div>
+        <div class="seg" id="ok-provider">
+          <button type="button" data-v="groq">GROQ</button>
+          <button type="button" data-v="gemini">GEMINI</button>
+          <button type="button" data-v="perplexity">PERPLEXITY</button>
+        </div>
+        <div class="ok-row">
+          <input type="password" class="inp" id="ok-key" autocomplete="off" spellcheck="false"
+                 aria-label="Your AI key" placeholder="paste your key"/>
+          <button class="btn" id="ok-use" type="button">USE KEY</button>
+        </div>
+        <p class="hint" id="ok-msg" role="status"></p>
+        <p class="hint">Pays for research you run here. Kept in this tab only and never saved,
+          so you paste it again after a refresh. Groq is free but cannot search the web;
+          Gemini and Perplexity can, and need a funded account.</p>
+      </div>` : '';
 
   const pkRow = (provider, label, configured) => `
     <div class="pk-row" data-pk="${provider}" style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
@@ -1602,14 +1640,18 @@ export function showConfigModal(authenticated, isOwner, checks, onAction, onPref
       <div class="fld">
         <div class="fld-l">Session</div>
         <p class="hint" style="margin-bottom:8px;line-height:1.8">
-          ${authenticated
+          ${user
+            ? `Signed in with Google as <b>${escapeHtml(user.email)}</b>.`
+            : authenticated
             ? 'Unlocked — paid research is armed. The credential is held in an <b>HttpOnly</b> cookie this page cannot read.'
             : 'Locked — quant, charts and P&amp;L still work. Unlock with your <b>AGENT_SECRET</b> to run paid research.'}
         </p>
+        ${!authenticated && google ? googleButton() : ''}
         <button class="${authenticated ? 'btn-danger' : 'btn'}" data-session type="button"
                 style="padding:8px 16px">${authenticated ? 'SIGN OUT' : 'UNLOCK ▸'}</button>
       </div>
       ${aiResearchField}
+      ${ownKeyField}
       <div class="fld">
         <div class="fld-l">Accent</div>
         <div class="swatch" id="cfg-accent">
@@ -1676,6 +1718,37 @@ export function showConfigModal(authenticated, isOwner, checks, onAction, onPref
         }
       };
     });
+  }
+
+  if (user) {
+    let current = selfKey;
+    let provider = current?.provider || 'groq';
+    const seg = box.querySelector('#ok-provider');
+    const input = box.querySelector('#ok-key');
+    const msg = box.querySelector('#ok-msg');
+    const paint = () => {
+      seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === provider));
+      msg.className = `hint${current ? ' ok' : ''}`;
+      msg.textContent = current ? `● Using your ${current.provider.toUpperCase()} key in this tab.`
+                                : 'No key yet. Quant, charts and news work without one.';
+    };
+    seg.querySelectorAll('button').forEach(b => { b.onclick = () => { provider = b.dataset.v; paint(); }; });
+    const use = () => {
+      const key = input.value.trim();
+      if (key.length < 20) {
+        msg.className = 'hint bad';
+        msg.textContent = key ? 'That looks too short to be a key.' : 'Paste a key first.';
+        input.focus();
+        return;
+      }
+      input.value = '';
+      current = { provider, key };
+      onSelfKey(current);
+      paint();
+    };
+    box.querySelector('#ok-use').onclick = use;
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') use(); });
+    paint();
   }
 
   box.querySelector('[data-cancel]').onclick = close;
