@@ -130,6 +130,18 @@ def _find_row(df, candidates: tuple[str, ...]):
     return None, None
 
 
+def _filled_before(df, candidates: tuple[str, ...]) -> bool:
+    """Whether an accepted label has a figure in any year.
+
+    A row empty in every year is no row. Exact labels only: a look-alike is no
+    sign the company files the line.
+    """
+    wanted = {c.lower() for c in candidates}
+    return any(_finite(v) is not None
+               for label, row in df.iterrows() if str(label).lower() in wanted
+               for v in row.values)
+
+
 def _period_label(columns, index: int) -> str | None:
     try:
         return str(columns[index])[:10]
@@ -164,8 +176,7 @@ def _fetch(ticker: str) -> dict:
 
         value = _finite(series.iloc[0]) if len(series) else None
         if value is None:
-            # Exact labels only: a look-alike row is no sign the line exists.
-            if label.lower() in (c.lower() for c in candidates):
+            if _filled_before(df, candidates):
                 out["blank"].append(field)
             continue
 

@@ -312,6 +312,18 @@ def offline_checks() -> None:
     check("[no operating-income row] a financial filer is still read as a bank",
           set(natures.values()) == {UNSUPPORTED}, str(natures))
 
+    empty = {**_STUB_INC, "Operating Income": [_NAN, _NAN], "EBIT": [_NAN, _NAN]}
+    q = _stubbed({"sector": "Financial Services", "industry": "Banks - Diversified"}, inc=empty)
+    natures = {m: (q.get("metric_status") or {}).get(m, {}).get("nature")
+               for m in ("roic", "fcf_yield", "dcf")}
+    check("[row blank in every year, financial] read as a bank",
+          set(natures.values()) == {UNSUPPORTED}, str(natures))
+    q = _stubbed(inc=empty)
+    s = (q.get("metric_status") or {}).get("roic", {})
+    check("[row blank in every year, industrial] same reason as no row",
+          s.get("nature") == STRUCTURAL
+          and "carries no operating-income line" in s.get("reason", ""), str(s))
+
     # -- true reasons: very high growth --
     q = _stubbed({"earningsGrowth": 1.2})
     reason = (q.get("metric_status") or {}).get("peg_ratio", {}).get("reason", "")
