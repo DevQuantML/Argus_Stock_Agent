@@ -51,7 +51,7 @@ function inline(text) {
       if (url) return `${keep(openLink(url))}${label}</a>`;
       const end = addressEnd(bare);
       const address = bare.slice(0, end);
-      if (address.endsWith('//')) return whole;     // nothing but the scheme
+      if (/^https?:\/\/$/.test(address)) return whole;     // nothing but the scheme
       return before + keep(`${openLink(address)}${address}</a>`) + bare.slice(end);
     })
     .replace(/`([^`]+)`/g, '<code>$1</code>')

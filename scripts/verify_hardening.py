@@ -1569,6 +1569,8 @@ def _check_markdown_links():
         "apostrophe": "[McDonald's](https://en.wikipedia.org/wiki/McDonald's)",
         "bare_apostrophe": "See https://a.test/McDonald's.",
         "quoted": "see (https://a.test/x') now",
+        "slashes": "See https://a.test/x// and https://b.test//.",
+        "scheme_only": "type https:// or http://. first",
     }
     with tempfile.TemporaryDirectory(prefix="argus-md-") as tmp:
         src = Path(__file__).resolve().parent.parent / "static" / "js" / "md.js"
@@ -1637,6 +1639,9 @@ def _check_markdown_links():
           (hrefs["bare_apostrophe"], "McDonald&#39;s</a>." in out["bare_apostrophe"]),
           (["https://a.test/McDonald%27s"], True))
     check("a closing quote stays outside a bare address", hrefs["quoted"], ["https://a.test/x"])
+    check("an address ending in // is a link", hrefs["slashes"],
+          ["https://a.test/x//", "https://b.test//"])
+    check("a scheme with nothing after it is left as text", hrefs["scheme_only"], [])
 
 
 main()
