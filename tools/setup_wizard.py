@@ -328,16 +328,12 @@ def verify_key_live(provider: str, api_key: str) -> tuple[bool, str]:
     run_wizard(). Never raises, never echoes the key. Costs at most a few
     cents on Perplexity, nothing on Groq's free tier — and only ever the
     caller's own money, never the operator's."""
-    from openai import OpenAI
-
-    from tools.perplexity_research import _GROQ_FAST, _SONAR
+    from tools.perplexity_research import _GROQ_FAST, _SONAR, _openai_client
 
     if provider == "perplexity":
-        client = OpenAI(api_key=api_key, base_url="https://api.perplexity.ai")
-        model = _SONAR
+        client, model = _openai_client("perplexity", api_key), _SONAR
     else:
-        client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
-        model = _GROQ_FAST
+        client, model = _openai_client("groq", api_key), _GROQ_FAST
 
     try:
         response = client.chat.completions.create(
