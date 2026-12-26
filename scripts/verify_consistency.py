@@ -151,7 +151,18 @@ def main():
     # Unlocking from CONFIG had a handler of its own, which skipped loading the
     # book: the owner was signed in with no holdings on screen until a reload.
     check("every unlock takes the same path",
-          (app_code.count("onUnlocked:"), "showUnlock" in app_code), (1, False))
+          (app_code.count("onUnlocked:"), bool(re.search(r"\bshowUnlock\b", app_code))),
+          (1, False))
+    # ...and only the first one starts the terminal: a second start attaches
+    # every listener twice.
+    check("the terminal is started once",
+          (app_code.count("startTerminal()"),
+           "if (!started) { started = true; ui.boot(lines, () => startTerminal()); return; }"
+           in app_code), (2, True))
+    # Opening a view used to clear the pane a paid run was still writing into.
+    host = app_code[app_code.index("function freshHost()"):]
+    check("opening a view hides a result, never clears it",
+          "clearOut" in host[:host.index("\n}")], False)
 
     # ── 5. A missing price is known by its wording ────────────────────────
     # A staged run labels what is left "not run" rather than "provider down",

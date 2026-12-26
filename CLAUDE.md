@@ -222,6 +222,11 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   stall that blocked a paid run mid-flight. `typeHTML()` bails to an instant
   reveal on hidden tab / reduced motion / a time cap, and `typeBlock()` caps it
   again at the call site.
+- **A page opened over a result hides it, never clears it.** A paid run keeps
+  writing into `#out` while the reader is on PORTFOLIO, PROFILE or another tab.
+  `freshHost()` puts that page in a `[data-aside]` box, `#out.aside` hides the
+  rest, `cacheTab()` leaves the box out and `ui.follow()` does not scroll under it.
+  Clearing the pane there lost results that had been paid for.
 - **Init steps are individually try/caught** in `app.js`. A single missing
   alias in `wire()` once silently killed the whole command line while every
   panel still looked healthy — failures now toast loudly.

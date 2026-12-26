@@ -146,7 +146,7 @@ async function bootSequence() {
   const ok = (t) => ({ t: `  ✓ ${t}`, c: 'green' });
   const dim = (t) => ({ t: `  · ${t}`, c: 'txt-muted' });
   const warn = (t) => ({ t: `  ⚠ ${t}`, c: 'gold' });
-  const bad = (t) => ({ t: `  ✕ ${t}`, c: 'red' });
+  const bad = (t) => ({ t: `  ✕ ${t}`, c: 'red', failed: true });
 
   lines.push({ t: '> LOADING INVESTMENT FRAMEWORK', c: 'txt' });
   lines.push({ t: '  [████████████████████] 100%', c: 'accent' });
@@ -346,20 +346,26 @@ function showTab(sym) {
   const t = state.tabs.find(x => x.sym === sym);
   if (!t) return;
   state.active = sym;
-  const host = state.busy && sym !== state.ticker ? freshHost() : $('out');
-  host.innerHTML = t.html;
+  if (state.busy && sym === state.ticker) {
+    ui.closeAside();              // the run is still writing here, so keep what it has
+    paintChart();
+  } else {
+    if (!state.busy) ui.clearOut();
+    (state.busy ? freshHost() : $('out')).innerHTML = t.html;
+  }
   wireChartControls();
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
   ui.setStatus('COMPLETE', 'ok');
 }
 
-/* Empties the pane for a view or another tab and returns a box to draw it in.
-   A run still writing appends after the box, so the two can be told apart. */
+/* A box for a view or another tab. What the pane held is hidden, not cleared:
+   a run may still be writing into it, and what it wrote was paid for. */
 function freshHost() {
+  ui.closeAside();
   const box = el('div');
   box.dataset.aside = '';
-  ui.clearOut();
+  $('out').classList.add('aside');
   $('out').appendChild(box);
   return box;
 }
@@ -387,7 +393,10 @@ function openTab(sym) {
 
 function cacheTab(sym) {
   const t = state.tabs.find(x => x.sym === sym);
-  if (t) t.html = $('out').innerHTML;
+  if (!t) return;
+  const page = $('out').cloneNode(true);
+  page.querySelectorAll(':scope > [data-aside]').forEach(n => n.remove());
+  t.html = page.innerHTML;
 }
 
 /* ── Welcome / help ──────────────────────────────────────────────────── */
@@ -743,13 +752,6 @@ function forgetBook() {
   const sym = state.ticker;
   if (state.view === 'research' && state.active === sym) cacheTab(sym);
   state.tabs = state.tabs.filter(t => t.sym === sym);
-  for (const t of state.tabs) {
-    // A view or another tab opened while the run was still writing.
-    const page = document.createElement('template');
-    page.innerHTML = t.html;
-    page.content.querySelectorAll('[data-aside]').forEach(n => n.remove());
-    t.html = page.innerHTML;
-  }
 
   state.info = null;
   state.portfolio = [];
@@ -807,7 +809,8 @@ async function research(rawSym, { paid = true, question } = {}) {
   // independent way to reach this, orthogonal to tier().
   const spent      = tier() === 'guest' && api.auth.divesLeft() <= 0;
   const spentHr    = tier() === 'hr' && api.auth.runsLeft() <= 0;
-  const hasSelfKey = !!state.selfKey;
+  const ownKey     = state.selfKey;      // unlocking clears it; this run goes on with it
+  const hasSelfKey = !!ownKey;
   // A customer holds a session too, but it carries no research on the owner's key.
   const hasKey     = (api.auth.has() && !isUser() && !spent && !spentHr) || hasSelfKey;
 
@@ -849,7 +852,7 @@ async function research(rawSym, { paid = true, question } = {}) {
        no ticker-binding to check — those all belong to the guest-budget
        system this caller was never part of. */
     if (hasSelfKey) {
-      await runSelfKeyResearch(sym, question, o);
+      await runSelfKeyResearch(sym, question, o, ownKey);
       cacheTab(sym);
       return;
     }
@@ -1045,8 +1048,7 @@ async function research(rawSym, { paid = true, question } = {}) {
    still wired the same way so Stop and the outer finally in research()
    (state.busy, the exec button, the "run complete" line) work identically
    for both paths without needing to know which one ran. */
-async function runSelfKeyResearch(sym, question, o) {
-  const { provider, key } = state.selfKey;
+async function runSelfKeyResearch(sym, question, o, { provider, key }) {
   const providerLabel = provider.toUpperCase();
 
   // tier: 'owner' selects showCostModal's à-la-carte UX (per-module
@@ -1440,7 +1442,7 @@ async function scan() {
     line.className = 'pl run';
     line.innerHTML = `<span class="ic spin">◐</span><span class="nm">${r.sym}</span><span class="mt">…</span>`;
     o.appendChild(line);
-    o.scrollTop = o.scrollHeight;
+    ui.follow(o);
     try {
       const d = await api.getQuant(r.sym);
       const q = d.quant || {}, s = d.stock || {};
@@ -1581,6 +1583,10 @@ async function runCommand(raw) {
   const [head, ...rest] = line.split(/\s+/);
   const cmd = head.toLowerCase();
   const arg = (rest[0] || '').toUpperCase().replace(/[^A-Z0-9.=-]/g, '');
+
+  if (state.busy && ['help', 'clear', 'brent', 'chart'].includes(cmd)) {
+    ui.toast('A run is in flight. Wait for it to finish, or press Stop.', 'warn'); return;
+  }
 
   switch (cmd) {
     case 'help':  help(); return;
@@ -2114,7 +2120,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   await api.auth.refresh();
 
   let started = false;
-  const enter = async () => {
+  const enter = async (unlocked = false) => {
     const lines = await bootSequence();
     if (!started) { started = true; ui.boot(lines, () => startTerminal()); return; }
 
@@ -2123,9 +2129,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     pricesFetched = false;
     paintAll();
     if (state.view !== 'research' || (!state.active && !state.busy)) showView(state.view);
-    const failed = lines.filter(l => l.c === 'red').map(l => l.t.trim());
+    const failed = lines.filter(l => l.failed).map(l => l.t.trim());
     if (failed.length) ui.toast(`Some data did not load: ${failed.join(' · ')}`, 'warn', 9000);
-    else if (api.auth.has()) ui.toast('Unlocked.', 'success', 3200);
+    else if (unlocked) ui.toast('Unlocked.', 'success', 3200);
   };
 
   /* Read the profile and decide: onboarding for a fresh install, terminal for
@@ -2150,13 +2156,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         // covers. Firing a 6-step coach-mark tour immediately after a 4-step
         // wizard is ten modal steps before they can type anything.
         try { localStorage.setItem('argus.toured', '1'); } catch { /* fine */ }
-        enter();
+        enter(true);
       });
       return;
     }
 
     applyTailoring(profile);
-    enter();
+    enter(true);
   };
 
   const landing = (mode, notice = '') => views.showLanding({

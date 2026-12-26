@@ -556,7 +556,19 @@ export const out = () => $('out');
 
 export function clearOut() {
   const o = out();
-  if (o) o.innerHTML = '';
+  if (o) { o.innerHTML = ''; o.classList.remove('aside'); }
+}
+
+/* Closes the view or tab opened over a result and shows the result again. */
+export function closeAside() {
+  const o = out();
+  o.querySelector(':scope > [data-aside]')?.remove();
+  o.classList.remove('aside');
+}
+
+/* Follows new output, unless another page is open over it. */
+export function follow(o = out()) {
+  if (!o.classList.contains('aside')) o.scrollTop = o.scrollHeight;
 }
 
 export function writeLine(text, cls = '') {
@@ -564,7 +576,7 @@ export function writeLine(text, cls = '') {
   if (!o) return null;
   const n = el('div', cls, text);
   o.appendChild(n);
-  o.scrollTop = o.scrollHeight;
+  follow(o);
   return n;
 }
 
@@ -610,7 +622,7 @@ export function typeHTML(container, html, done) {
 
   const revealAll = () => {
     for (const n of nodes) n.node.nodeValue = n.full;
-    scroller.scrollTop = scroller.scrollHeight;
+    follow(scroller);
   };
   const stop = () => {
     cancelled = true;
@@ -628,7 +640,7 @@ export function typeHTML(container, html, done) {
     const cur = nodes[i];
     ch = Math.min(cur.full.length, ch + CHUNK);
     cur.node.nodeValue = cur.full.slice(0, ch);
-    scroller.scrollTop = scroller.scrollHeight;
+    follow(scroller);
     if (ch >= cur.full.length) { i++; ch = 0; }
     if (i >= nodes.length) {
       document.removeEventListener('visibilitychange', onHide);
@@ -1039,7 +1051,7 @@ export function renderVerdict(container, text) {
   box.append(body);
 
   container.appendChild(box);
-  container.scrollTop = container.scrollHeight;
+  follow(container);
 }
 
 /* ── Inspector ───────────────────────────────────────────────────────── */
