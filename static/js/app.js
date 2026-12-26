@@ -5,15 +5,15 @@
    Version query on each import so a redeploy can never pair a fresh app.js
    with a stale cached sub-module. Bump together with the ?v= in index.html. */
 
-import * as api from './api.js?v=45';
-import { drawChart, makeResponsive } from './chart.js?v=45';
-import { renderMarkdown, escapeHtml } from './md.js?v=45';
-import * as prefs from './theme.js?v=45';
-import * as ui from './ui.js?v=45';
-import * as views from './views.js?v=45';
-import * as tour from './tour.js?v=45';
+import * as api from './api.js?v=46';
+import { drawChart, makeResponsive } from './chart.js?v=46';
+import { renderMarkdown, escapeHtml } from './md.js?v=46';
+import * as prefs from './theme.js?v=46';
+import * as ui from './ui.js?v=46';
+import * as views from './views.js?v=46';
+import * as tour from './tour.js?v=46';
 import { DISCLAIMER, FRESHNESS_NOTE, guestAllowanceLine, hrAllowanceLine,
-         hrRunToast } from './copy.js?v=45';
+         hrRunToast } from './copy.js?v=46';
 
 const $  = ui.$;
 const $$ = ui.$$;
@@ -70,6 +70,9 @@ const state = {
 const tier      = () => api.auth.effectiveTier();
 const isOwner   = () => tier() === 'owner';
 const isVisitor = () => tier() === 'visitor';
+const isUser    = () => tier() === 'user';
+// The book on screen is theirs to edit: the owner's own, or a customer's own.
+const canEdit   = () => isOwner() || isUser();
 
 const FOLD_KEY  = 'argus.folded';
 const FOCUS_KEY = 'argus.focus';
@@ -168,14 +171,18 @@ async function bootSequence() {
       : bad('EQUITY_PRICE_FEED … UNAVAILABLE'));
     const geoN = Object.keys(info?.geo_transmission || {}).length;
     lines.push(infoResult.ok
-      ? (geoN ? ok(`GEO_TRANSMISSION …… ${geoN} VECTORS MAPPED`) : warn('GEO_TRANSMISSION …… NOT CONFIGURED'))
+      ? (geoN ? ok(`GEO_TRANSMISSION …… ${geoN} VECTORS MAPPED`)
+         : isUser() ? dim('GEO_TRANSMISSION …… NOTHING MATCHES YOUR BOOK YET')
+         : warn('GEO_TRANSMISSION …… NOT CONFIGURED'))
       : bad(`INFO_ENDPOINT ……… ${infoResult.error?.message || 'failed'}`));
   }
 
   // The two degraded/absent states get an actionable sub-line, not just a
   // status word — a fresh clone with no key should tell the reader what to
   // do next, not just that something is missing.
-  if (health?.checks?.perplexity_key) {
+  if (isUser()) {
+    lines.push(dim('AI_RESEARCH ……… RUNS ON YOUR OWN AI KEY · ADD IT IN ◈ CONFIG'));
+  } else if (health?.checks?.perplexity_key) {
     lines.push(ok('PERPLEXITY_API …… CONFIGURED · LIVE WEB'));
   } else if (health?.checks?.groq_key) {
     lines.push(warn('GROQ_API ………… FALLBACK · NO WEB SEARCH'));
@@ -187,6 +194,8 @@ async function bootSequence() {
 
   if (isOwner()) {
     lines.push(ok('SESSION ………… ACTIVE · AI ARMED'));
+  } else if (isUser()) {
+    lines.push(ok(`SESSION ………… SIGNED IN · ${api.auth.user?.email || ''}`));
   } else if (tier() === 'guest') {
     const g = api.auth.guest;
     const left = api.auth.divesLeft();
@@ -226,9 +235,8 @@ function tapeItems() {
 function paintAll() {
   ui.renderStatus(state.health, state.provider === 'groq' ? 'GROQ' : 'PERPLEXITY');
   ui.renderKeyState(tier(), api.auth.guest, api.auth.hr);
-  // Adding to the watchlist is an owner action; the server refuses it for
-  // anyone else, so do not offer the control.
-  $('btn-add')?.classList.toggle('hidden', !isOwner());
+  // The server refuses an edit from anyone else, so do not offer the control.
+  $('btn-add')?.classList.toggle('hidden', !canEdit());
   ui.renderBrent(state.brent, state.levels);
   ui.renderGeo(state.info?.geo_transmission, state.info?.portfolio || [], (t) => runCommand(`research ${t}`));
   buildRows();
@@ -257,7 +265,9 @@ function buildRows() {
   }
   state.rows = rows;
   ui.renderWatchlist(rows, (s) => runCommand(`research ${s}`), (s) => inspect(s),
-    isVisitor() ? 'The book is private. Research any ticker instead — try `quant AAPL`.'
+    isVisitor() && api.auth.google ? 'Sign in to keep a watchlist here, or research any ticker now — try `quant AAPL`.'
+    : isVisitor() ? 'The book is private. Research any ticker instead — try `quant AAPL`.'
+                : isUser() ? 'Nothing here yet. Type `add AAPL` to follow a ticker, or add what you own under PROFILE.'
                 : 'No instruments loaded.');
   ui.renderWatchFooter(rows, state.totals);
   loadSparklines();
@@ -400,6 +410,12 @@ function welcome() {
     h.textContent = hrAllowanceLine(api.auth.hr);
     if (h.textContent) o.appendChild(h);
   }
+  if (isUser()) {
+    const u = el('p', 'dim');
+    u.textContent = 'Your holdings, watchlist and research are private to your account.'
+      + (state.selfKey ? '' : ' AI research runs on your own AI key — add it in ◈ CONFIG.');
+    o.appendChild(u);
+  }
   if (!isOwner()) {
     const f = el('p', 'ld-disc');
     f.textContent = FRESHNESS_NOTE;
@@ -417,8 +433,8 @@ function help() {
     ['pos <SYM>', 'Open the position inspector.'],
     ['scan', 'Quant sweep across every holding. Free.'],
     ['brent', 'Brent framework detail and the current gate.'],
-    ['add <SYM>', 'Add a ticker to this browser\'s watchlist.'],
-    ['rm <SYM>', 'Remove a locally-added ticker.'],
+    ['add <SYM>', 'Add a ticker to your watchlist.'],
+    ['rm <SYM>', 'Remove a ticker from your watchlist or holdings.'],
     ['portfolio', 'Invested, P&L, XIRR, weights and the analyst outlook.'],
     ['profile', 'Edit tailoring, positions, buy dates and watchlist.'],
     ['focus', 'Reading mode — hide the side panels. Esc restores.'],
@@ -644,11 +660,20 @@ function aiLockedNote(spent, spentHr) {
     : spent
     ? 'Your included deep dive is complete. Quant, charts, history and news stay '
       + 'free and unlimited until your key expires.'
+    : isUser()
+    ? 'AI research on your account runs on your own AI key. A Groq key is free; Gemini and '
+      + 'Perplexity need a funded account.'
     : 'AI research is locked. Live web research, politician-trade disclosure, '
       + 'cross-source patterns and the final verdict need a key.';
   n.appendChild(p);
 
-  if (!spent && !spentHr && !isOwner()) {
+  if (isUser()) {
+    const add = document.createElement('button');
+    add.className = 'btn'; add.type = 'button'; add.textContent = 'ADD MY AI KEY';
+    add.style.marginTop = '12px';
+    add.onclick = openConfig;
+    n.appendChild(add);
+  } else if (!spent && !spentHr && !isOwner()) {
     const row = document.createElement('div');
     row.className = 'ld-actions';
     row.style.cssText = 'max-width:320px;margin-top:12px';
@@ -740,7 +765,8 @@ async function research(rawSym, { paid = true, question } = {}) {
   const spent      = tier() === 'guest' && api.auth.divesLeft() <= 0;
   const spentHr    = tier() === 'hr' && api.auth.runsLeft() <= 0;
   const hasSelfKey = !!state.selfKey;
-  const hasKey     = (api.auth.has() && !spent && !spentHr) || hasSelfKey;
+  // A customer holds a session too, but it carries no research on the owner's key.
+  const hasKey     = (api.auth.has() && !isUser() && !spent && !spentHr) || hasSelfKey;
 
   openTab(sym);
   ui.clearOut();
@@ -1030,6 +1056,12 @@ async function runSelfKeyResearch(sym, question, o) {
       if (err.kind === 'aborted') {
         ui.pipeline.set(modKey, 'cancelled');
         state.run.cancelled = true;
+      } else if (err.kind === 'expired') {
+        ui.pipeline.set(modKey, 'failed');
+        state.run.cancelled = true;
+        markRemainingLocked(modKey, 'signed out');
+        await api.auth.refresh();
+        openLanding('landing', views.SIGNIN_NOTES.expired);
       } else if (err.status === 403) {
         // ALLOW_BYOK_VISITORS got turned off mid-run, or never was on —
         // every remaining stage would hit the identical refusal.
@@ -1077,10 +1109,9 @@ async function runSelfKeyResearch(sym, question, o) {
         policy: texts.policy || '', patterns: texts.patterns || '',
       }, { signal: controller.signal });
 
-      // A self-key run has no session, so nothing saved this server-side —
-      // the owner/guest loop above doesn't need this call because
-      // api_research_synthesis already persists it (store.research_runs).
-      saveLocalHistory(sym, 'synthesis', res);
+      // An anonymous run is saved nowhere else. A customer's is already in
+      // their account, which is where showHistory() reads it from.
+      if (!isUser()) saveLocalHistory(sym, 'synthesis', res);
 
       ui.renderVerdict(o, res.synthesis);
       if (res.bull_case || res.bear_case) {
@@ -1121,9 +1152,11 @@ async function runSelfKeyResearch(sym, question, o) {
    live only as local variables for the one request that uses them. */
 async function runModelCourt(sym) {
   if (state.busy) { ui.toast('A run is already in flight.', 'warn'); return; }
-  if (!isOwner() && tier() !== 'guest' && tier() !== 'hr') {
-    ui.toast('Model Court needs an unlocked session — the owner\'s key, or a guest key. '
-           + 'Type `request` to ask the owner for access.', 'warn', 7000);
+  if (isVisitor()) {
+    ui.toast(api.auth.google
+      ? 'Sign in first — Model Court is part of an account.'
+      : 'Model Court needs an unlocked session — the owner\'s key, or a guest key. '
+        + 'Type `request` to ask the owner for access.', 'warn', 7000);
     return;
   }
   // The HR budget (unlike a guest's, which never touches Model Court at all)
@@ -1250,7 +1283,7 @@ async function showHistory(rawSym) {
   const o = ui.out();
 
   let runs;
-  if (isOwner() || tier() === 'guest' || tier() === 'hr') {
+  if (!isVisitor()) {
     try {
       runs = (await api.getResearchHistory(sym)).runs || [];
     } catch (err) {
@@ -1468,8 +1501,10 @@ const CMDS = ['research', 'quant', 'chart', 'scan', 'brent', 'pos', 'add', 'rm',
    with a 403 regardless; catching it here means the reader gets a sentence
    about whose book it is instead of a bare permission error. */
 function refuseBookEdit(verb) {
-  if (isOwner()) return false;
-  ui.toast(isVisitor()
+  if (canEdit()) return false;
+  ui.toast(isVisitor() && api.auth.google
+    ? 'Sign in to keep your own watchlist and holdings.'
+    : isVisitor()
     ? `The watchlist belongs to the terminal's owner. Type \`request\` to ask for access.`
     : `Guest access is read-only — you cannot ${verb} the owner's book.`, 'warn', 6000);
   return true;
@@ -1693,7 +1728,10 @@ async function showView(name) {
   if (isVisitor()) {
     views.renderLockedView(out, {
       title: VIEW_LABEL[name],
-      body: name === 'portfolio'
+      body: api.auth.google
+        ? 'Sign in to keep your own portfolio, watchlist and research here. Research on any '
+          + 'ticker stays free and open to you without an account.'
+        : name === 'portfolio'
         ? 'The book — positions, P&L, XIRR and the analyst outlook — belongs to '
           + 'this terminal\'s owner. Research on any ticker stays free and open to you.'
         : 'Profile settings belong to the terminal\'s owner. Your appearance '
@@ -1865,7 +1903,10 @@ function openConfig() {
      require_owner on the server. */
   ui.showConfigModal(api.auth.has(), api.auth.isOwner(), state.health?.checks, async (action) => {
     if (action === 'signout') {
+      const mine = isUser();
       const done = await api.auth.signOut();
+      // Start over, so nothing of theirs stays on a screen someone else may use.
+      if (mine && done) { location.replace('/'); return; }
       ui.renderKeyState('visitor', null);
       ui.toast(done ? 'Signed out. AI research is locked.'
                     : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
@@ -1898,6 +1939,9 @@ function openConfig() {
     } catch (err) {
       return { ok: false, message: (err && err.message) || 'Could not reach the server.' };
     }
+  }, {
+    user: api.auth.user, google: api.auth.google, selfKey: state.selfKey,
+    onSelfKey: (own) => { state.selfKey = own; },
   });
 }
 
@@ -2004,6 +2048,12 @@ async function promptAdd() {
 document.addEventListener('DOMContentLoaded', async () => {
   ui.initTooltips();
 
+  // How a trip to Google ended, if that is where this page load came from.
+  // Read once and dropped from the address, so a refresh does not repeat it.
+  const params = new URLSearchParams(location.search);
+  const signin = views.SIGNIN_NOTES[params.get('signin')] || '';
+  if (params.has('signin')) history.replaceState(null, '', location.pathname);
+
   // Session first: the boot log reports the tier, so it must know it.
   await api.auth.refresh();
 
@@ -2015,15 +2065,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   /* Read the profile and decide: onboarding for a fresh install, terminal for
      everyone else.
 
-     OWNER ONLY. Onboarding ends in POST /api/profile and POST /api/positions,
-     which are owner-gated now — walking a guest through four steps and then
+     Only for someone with a book of their own. Onboarding ends in POST
+     /api/profile and POST /api/positions, which refuse a guest — walking a guest through four steps and then
      failing the save would be a cruel way to find that out. A visitor has no
      session at all and would simply 401 on the first read. */
   const enterOrOnboard = async () => {
-    let profile = null;
-    try { profile = (await api.getProfile()).profile; } catch { /* store may be new */ }
+    let profile = null, known = true;
+    try { profile = (await api.getProfile()).profile; }
+    catch { known = isOwner(); }       // a failed read is not proof that a customer is new
 
-    if (!profile && isOwner()) {
+    if (!profile && known && canEdit()) {
       let positions = {};
       try { positions = (await api.getPositions()).positions; } catch { /* empty book */ }
       views.showOnboarding(positions, async () => {
@@ -2042,8 +2093,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     enter();
   };
 
-  const landing = (mode) => views.showLanding({
-    mode,
+  const landing = (mode, notice = '') => views.showLanding({
+    mode, notice,
     onUnlocked: async () => {
       // A real session now exists and takes priority. Without this,
       // state.selfKey (once set) shadows it forever: research() checks
@@ -2079,10 +2130,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (!api.auth.has()) {
     let chose = null;
     try { chose = sessionStorage.getItem('argus.visitor'); } catch { /* fine */ }
-    if (chose) { await enter(); return; }
-    landing('landing');
+    if (chose && !signin) { await enter(); return; }
+    landing('landing', signin);
     return;
   }
+  if (signin) ui.toast(signin, 'warn', 9000);
 
   await enterOrOnboard();
 });
