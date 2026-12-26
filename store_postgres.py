@@ -23,7 +23,7 @@ Design notes carried over unchanged from store.py:
   * Every query is parameterised (%s placeholders here, ? there) — no
     f-string SQL anywhere in this file either.
   * Every ticker write goes through validate_ticker().
-  * Session tokens are stored as SHA-256 hashes only.
+  * Session tokens are stored only as hashes.
 
 Where this file genuinely differs, and why:
   * No _migrate(). There is no existing Postgres data to migrate — the

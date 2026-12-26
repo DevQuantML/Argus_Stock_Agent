@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=46';
-import { renderMarkdown, escapeHtml } from './md.js?v=46';
-import * as ui from './ui.js?v=46';
-import * as prefs from './theme.js?v=46';
-import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=46';
+import * as api from './api.js?v=47';
+import { renderMarkdown, escapeHtml } from './md.js?v=47';
+import * as ui from './ui.js?v=47';
+import * as prefs from './theme.js?v=47';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=47';
 
 const $ = ui.$;
 const el = ui.el;
@@ -1130,9 +1130,8 @@ async function renderAdmin(host) {
     const ok = await ui.confirmAction(
       'REVOKE ALL GUEST ACCESS',
       'Revokes every issued guest key and signs out every guest immediately. '
-      + 'Your own session is unaffected. Note that rotating AGENT_SECRET does NOT '
-      + 'do this — sessions are checked before the secret is, so this is the only '
-      + 'way to actually cut guests off.',
+      + 'Your own session is unaffected. Changing AGENT_SECRET also signs guests '
+      + 'out, but their keys still work. This button revokes the keys.',
       'REVOKE ALL');
     if (!ok) return;
     try {

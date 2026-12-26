@@ -156,6 +156,14 @@ def main():
         else:
             os.environ["AGENT_SECRET"] = old_secret
 
+    mine, _ = store.create_session("owner")
+    other, _ = store.create_session("owner")
+    check("revoking other owner sessions removes at least the other",
+          store.revoke_other_owner_sessions(mine) >= 1, True)
+    check("...the other is gone", store.session_info(other), None)
+    check("...and the caller's is kept", store.session_info(mine) is not None, True)
+    store.destroy_session(mine)
+
     past = datetime.now(timezone.utc) - timedelta(days=1)
     expired_token, _ = store.create_session("owner", expires_at=past)
     check("an already-expired session resolves to None",

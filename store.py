@@ -11,7 +11,7 @@ Design notes:
   * Every query is parameterised — no f-string SQL anywhere in this file.
   * Every ticker write goes through validate_ticker() so a malformed symbol
     cannot reach yfinance or a prompt via the database.
-  * Session tokens are stored as SHA-256 hashes. A database read must not yield
+  * Session tokens are stored only as hashes. A database read must not yield
     a usable credential.
 """
 
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     guest_key_id INTEGER
 );
 -- Guest keys: time-boxed credentials the operator issues to other people.
--- Only the SHA-256 of the key is stored, same rule as sessions above — a
+-- Only the SHA-256 of the key is stored — a
 -- database read must not yield a usable credential. key_prefix is the first
 -- few characters, kept in the clear purely so the admin list can identify a
 -- row; it is far too short to be guessed back into a key.
@@ -682,7 +682,7 @@ GUEST_MODULES = ("report", "context", "policy", "patterns", "synthesis")
 def create_guest_key(label: str = "", hours: int = GUEST_HOURS) -> tuple[int, str, datetime]:
     """Mint a key. Returns (id, raw_key, expires_at); the raw key is shown once.
 
-    Only the SHA-256 is persisted, the same rule the sessions table follows —
+    Only the SHA-256 is persisted —
     a database read must not yield a usable credential. key_prefix keeps the
     first few characters in the clear so the operator's admin list can identify
     a row; at 6 characters it is far too short to be guessed back into a key.

@@ -1363,7 +1363,6 @@ def main():
     sh.post("/api/session", json={"key": derive_hr_key(old_secret)})
     shared_id = store.guest_key_for(shared_key)["id"]
     store.consume_guest_unit(shared_id, "NVDA", "report")
-    used_before = store.guest_usage(shared_id)
     check("CONTROL: owner, guest and preview are all signed in",
           [signed_in(so), signed_in(sg), signed_in(sh)], [True, True, True])
     try:
@@ -1373,7 +1372,9 @@ def main():
         check("...and the preview's", sh.get("/api/positions").status_code, 401)
         r = sg.post("/api/session", json={"key": shared_key})
         check("the same guest key signs in again", (r.status_code, r.json().get("tier")), (200, "guest"))
-        check("...with the same stages used", store.guest_usage(shared_id), used_before)
+        g = sg.get("/api/session").json().get("guest") or {}
+        check("...and the new session has the same stages used",
+              (g.get("modules_used"), g.get("dive_ticker")), (1, "NVDA"))
     finally:
         os.environ["AGENT_SECRET"] = old_secret
     check("with the old secret back the same cookie works",
