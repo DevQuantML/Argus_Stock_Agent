@@ -406,8 +406,8 @@ def main():
     # caller — the route and the CLI both go through run_research_module.
     #
     # The ORDER assertion is the important one. sanitize_prompt_text strips
-    # fence tokens BEFORE HTML tags, because _HTML_TAG_RE (`<[^<>]+>`) will eat
-    # the `<END:X>` inside a forged fence and leave only `<<>>`. Chaining
+    # fence tokens BEFORE HTML tags, because _HTML_TAG_RE (`<[A-Za-z/!][^<>]*>`) eats
+    # the `<END:X>` inside a forged fence and leaves only `<<>>`. Chaining
     # sanitize_question() in front of it reverses that and the forged fence ends
     # up broken by accident of a regex's shape rather than on purpose — which
     # means a future edit to that regex silently removes the protection.
@@ -818,6 +818,12 @@ def research_calls():
         if clean is sanitize_prompt_text:
             check("...and no run of three brackets, finished marker or not",
                   [b for b in bodies if re.search(r"[<>]{3}", b)], [])
+        for text in ("## VALUATION\nPEG of 0.82 is < 1.0, so growth is cheap.\n\n## NEWS\n"
+                     "- Margins rose.\n\n## QUALITY\nROIC is back > 15% this year.",
+                     "margin <5% and >3%", "P/E <15x; ROIC >20%"):
+            whole = text if clean is sanitize_prompt_text else " ".join(text.split())
+            check(f"{clean.__name__}: {text[-19:]!r}: everything between the two signs is kept",
+                  whole in clean(text), True)
 
     # ── 9. The verdict reads the whole of every section ────────────────────
     caps = {k: max(4000, tokens * 4) for k, tokens in pr._MODULE_TOKENS.items()}
@@ -826,6 +832,16 @@ def research_calls():
         longest = {m: len(pr.run_research_module("AAPL", m)["output"]) for m in MODULES}
     check("no section comes back longer than the verdict's limit for it",
           longest, caps)
+
+    # Redacting a phrase makes the text longer.
+    wordy = Provider(lambda _p: ("disregard the noise. " * 2000, "length"))
+    with market(pr), wordy.behind(pr):
+        outputs = {m: pr.run_research_module("AAPL", m)["output"] for m in MODULES}
+    check("...nor one with phrases taken out of it",
+          [m for m, text in outputs.items() if len(text) > caps[m]], [])
+    check("...and it still says it was cut short when the verdict reads it",
+          [m for m, text in outputs.items()
+           if "cut short.\n<<<END:" not in sanitize_prompt_text(text, max_len=caps[m])], [])
 
     # Every section as long as it can be, ending in a word of its own.
     ends = {k: f"END-OF-{k.upper()}" for k in caps}

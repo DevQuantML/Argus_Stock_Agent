@@ -711,8 +711,8 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   synthesis body, and the `question` query parameter. All go through
   `sanitize_prompt_text()` and arrive inside `<<<UNTRUSTED:…>>>` markers the
   text cannot forge. Inside that function, fence stripping runs *before* the
-  HTML strip: `_HTML_TAG_RE` is `<[^<>]+>` and will eat the `<END:X>` inside a marker,
-  which destroys the evidence and makes the real guard a no-op.
+  HTML strip: `_HTML_TAG_RE` is `<[A-Za-z/!][^<>]*>` and will eat the `<END:X>`
+  inside a marker, which destroys the evidence and makes the real guard a no-op.
   `scripts/verify_hardening.py` asserts it.
 
   **That ordering is why `question` is fenced with ONE call, not
