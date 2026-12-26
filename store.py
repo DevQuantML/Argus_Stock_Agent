@@ -22,9 +22,11 @@ import os
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import accounts
 from config import MY_PORTFOLIO, WATCHLIST
 from tools.validator import validate_ticker
 
@@ -151,7 +153,10 @@ CREATE TABLE IF NOT EXISTS access_requests (
     status     TEXT NOT NULL DEFAULT 'pending'
                CHECK (status IN ('pending','approved','denied')),
     created_at TEXT NOT NULL,
-    decided_at TEXT
+    decided_at TEXT,
+    -- 'form' or 'google'. Someone who came through Google signs in with it, so
+    -- approving them must not also mint a guest key to the owner's book.
+    via        TEXT NOT NULL DEFAULT 'form'
 );
 CREATE TABLE IF NOT EXISTS outlook (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -206,7 +211,7 @@ def _connect() -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.executescript(_SCHEMA)
+        conn.executescript(_SCHEMA + accounts.SCHEMA)
         _migrate(conn)
         conn.commit()
         _conn = conn
@@ -260,6 +265,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError:
             pass
 
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(access_requests)")}
+    if "via" not in cols:
+        try:
+            conn.execute("ALTER TABLE access_requests ADD COLUMN via TEXT NOT NULL DEFAULT 'form'")
+        except sqlite3.OperationalError:
+            pass
+
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(watchlist)")}
     if "sector" not in cols:
         try:
@@ -290,6 +302,27 @@ def _exec(sql: str, args: tuple = ()) -> None:
     with _lock:
         c = _connect()
         c.execute(sql, args)
+        c.commit()
+
+
+@contextmanager
+def txn():
+    """One write transaction for accounts.py. Yields run(sql, args), which
+    returns (rows, rowcount). Holds _lock: nothing inside may call _rows(),
+    _exec() or another txn()."""
+    with _lock:
+        c = _connect()
+        c.execute("BEGIN IMMEDIATE")
+
+        def run(sql: str, args: tuple = ()):
+            cur = c.execute(sql, args)
+            return cur.fetchall(), cur.rowcount
+
+        try:
+            yield run
+        except BaseException:
+            c.rollback()
+            raise
         c.commit()
 
 
@@ -1104,7 +1137,8 @@ _MAX_PENDING = 200
 _MAX_REQUESTS = 1000
 
 
-def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, bool]:
+def create_access_request(email: str, email_norm: str, note: str,
+                          via: str = "form") -> tuple[str, bool]:
     """Record a request. Returns (outcome, is_new); outcome is 'ok' or 'closed'.
 
     The caller must map BOTH outcomes onto responses that do not reveal
@@ -1121,6 +1155,10 @@ def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, 
     approved/denied one. The caller uses it to gate the owner's Telegram
     notification: without this, a denied address retried on a timer would
     page the owner's phone forever for a submission that changes nothing.
+
+    `via` is 'google' for a sign-in Google has vouched for. It sticks: a later
+    post of the public form, which anyone can fill in with any address, must
+    not turn a verified request back into one that mints a guest key.
     """
     with _lock:
         c = _connect()
@@ -1139,11 +1177,13 @@ def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, 
             return "closed", False
 
         c.execute(
-            """INSERT INTO access_requests (email, email_norm, note, status, created_at)
-               VALUES (?,?,?, 'pending', ?)
-               ON CONFLICT(email_norm) DO UPDATE SET note = excluded.note
+            """INSERT INTO access_requests (email, email_norm, note, status, created_at, via)
+               VALUES (?,?,?, 'pending', ?,?)
+               ON CONFLICT(email_norm) DO UPDATE SET
+                 note = CASE WHEN excluded.via = 'google' THEN access_requests.note ELSE excluded.note END,
+                 via  = CASE WHEN excluded.via = 'google' THEN 'google' ELSE access_requests.via END
                  WHERE access_requests.status = 'pending'""",
-            (email[:254], email_norm, (note or "")[:280], _now()),
+            (email[:254], email_norm, (note or "")[:280], _now(), via),
         )
         c.commit()
         return "ok", is_new

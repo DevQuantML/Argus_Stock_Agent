@@ -52,6 +52,7 @@ from datetime import date, datetime, timedelta, timezone
 import psycopg2
 import psycopg2.extras
 
+import accounts
 import db_power
 from config import MY_PORTFOLIO, WATCHLIST
 from db_power import DatabaseUnavailable
@@ -160,7 +161,8 @@ CREATE TABLE IF NOT EXISTS access_requests (
     status     TEXT NOT NULL DEFAULT 'pending'
                CHECK (status IN ('pending','approved','denied')),
     created_at TEXT NOT NULL,
-    decided_at TEXT
+    decided_at TEXT,
+    via        TEXT NOT NULL DEFAULT 'form'   -- see store.py
 );
 CREATE TABLE IF NOT EXISTS outlook (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -261,7 +263,7 @@ def _connect():
         conn.autocommit = False
         try:
             with conn.cursor() as cur:
-                cur.execute(_SCHEMA)
+                cur.execute(_SCHEMA + accounts.SCHEMA)
                 # This file has no _migrate() — CREATE TABLE IF NOT EXISTS ships
                 # every table in its final shape on a fresh database, per this
                 # module's own docstring. But guest_keys.role is a column added
@@ -278,6 +280,8 @@ def _connect():
                 # later in the DDL.
                 cur.execute("ALTER TABLE guest_keys ADD COLUMN IF NOT EXISTS "
                             "role TEXT NOT NULL DEFAULT 'guest'")
+                cur.execute("ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS "
+                            "via TEXT NOT NULL DEFAULT 'form'")
                 cur.execute("SAVEPOINT add_role_check")
                 try:
                     cur.execute("ALTER TABLE guest_keys ADD CONSTRAINT "
@@ -423,6 +427,19 @@ def _exec(sql: str, args: tuple = ()) -> None:
     with _txn() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, args)
+
+
+@contextmanager
+def txn():
+    """Same contract as store.txn(). accounts.py writes portable SQL with `?`
+    placeholders and no literal `%`; this is where they become psycopg2's."""
+    with _txn() as conn:
+        with conn.cursor() as cur:
+            def run(sql: str, args: tuple = ()):
+                cur.execute(sql.replace("?", "%s"), args)
+                return (cur.fetchall() if cur.description else []), cur.rowcount
+
+            yield run
 
 
 def _loads(s: str, fallback):
@@ -1032,7 +1049,8 @@ _MAX_PENDING = 200
 _MAX_REQUESTS = 1000
 
 
-def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, bool]:
+def create_access_request(email: str, email_norm: str, note: str,
+                          via: str = "form") -> tuple[str, bool]:
     with _txn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'")
@@ -1047,11 +1065,13 @@ def create_access_request(email: str, email_norm: str, note: str) -> tuple[str, 
                 return "closed", False
 
             cur.execute(
-                """INSERT INTO access_requests (email, email_norm, note, status, created_at)
-                   VALUES (%s,%s,%s, 'pending', %s)
-                   ON CONFLICT (email_norm) DO UPDATE SET note = excluded.note
+                """INSERT INTO access_requests (email, email_norm, note, status, created_at, via)
+                   VALUES (%s,%s,%s, 'pending', %s,%s)
+                   ON CONFLICT (email_norm) DO UPDATE SET
+                     note = CASE WHEN excluded.via = 'google' THEN access_requests.note ELSE excluded.note END,
+                     via  = CASE WHEN excluded.via = 'google' THEN 'google' ELSE access_requests.via END
                      WHERE access_requests.status = 'pending'""",
-                (email[:254], email_norm, (note or "")[:280], _now()),
+                (email[:254], email_norm, (note or "")[:280], _now(), via),
             )
             return "ok", is_new
 
