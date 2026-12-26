@@ -274,6 +274,20 @@ _PAGE_CSP = (
 )
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
+_SAVED_RESEARCH_PATH = re.compile(r"/api/research/[^/]+/history")
+
+
+def _opened_outside_the_page(request: Request) -> bool:
+    """A paid research address opened as a link, image or frame.
+
+    The cost confirmation is in the page, so research starts only from the
+    page's own fetch ("empty"). Scripts and curl send no Sec-Fetch-Dest.
+    """
+    path = request.scope["path"]          # what the router matches
+    return (path.startswith("/api/research/")
+            and not _SAVED_RESEARCH_PATH.fullmatch(path)
+            and request.headers.get("sec-fetch-dest", "empty") != "empty")
+
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -300,10 +314,21 @@ async def add_security_headers(request: Request, call_next):
                     content={"error": "rate limit exceeded"},
                     headers={"Retry-After": str(window)},
                 )
+        elif _opened_outside_the_page(request):
+            response = JSONResponse(status_code=403, content={
+                "error": "Start research from the ARGUS page.", "code": "page_only"})
         else:
             response = await call_next(request)
     else:
         response = await call_next(request)
+
+    # These answers can hold the book, so the browser must not keep a copy.
+    if path.startswith(("/api/", "/auth/")):
+        response.headers["Cache-Control"] = "no-store"
+    # And drop what it kept before, when someone signs out or leaves.
+    if (request.method == "DELETE" and path in ("/api/session", "/api/account")
+            and response.status_code == 200):
+        response.headers["Clear-Site-Data"] = '"cache"'
 
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"

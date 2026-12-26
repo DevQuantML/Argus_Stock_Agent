@@ -17,29 +17,42 @@ export function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, ch => ESCAPES[ch]);
 }
 
+/* Both link forms: [label](address), or a bare address after a space or "(".
+   The label has no bracket in it, which keeps a long run of "[" quick. */
+const ADDRESS = String.raw`https?:\/\/(?:&amp;|[^\s)&<>"'\0])+`;
+const LINK = new RegExp(String.raw`\[([^\[\]]+)\]\((${ADDRESS})\)|(^|[\s(])(${ADDRESS})`, 'g');
+
+const openLink = (href) => `<a href="${href}" target="_blank" rel="noopener noreferrer">`;
+
 /* Inline formatting. Runs on already-escaped text, so any < > in the source
-   is inert by this point and only our own markup survives. */
+   is inert by this point and only our own markup survives.
+
+   Links are written first, once, and set aside behind \0n\0 marks, so the
+   code and emphasis rules cannot change an address. */
 function inline(text) {
+  const kept = [];
+  const keep = (html) => `\0${kept.push(html) - 1}\0`;
   return text
+    .replace(LINK, (whole, label, url, before, bare) => {
+      // Only http(s) links — blocks javascript: and data: URLs by construction.
+      if (url) return `${keep(openLink(url))}${label}</a>`;
+      // Trailing stars and backticks close the markup around the address.
+      const tail = bare.match(/[*`]*$/)[0];
+      const href = bare.slice(0, bare.length - tail.length);
+      return before + keep(`${openLink(href)}${href}</a>`) + tail;
+    })
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    // Only http(s) links — blocks javascript: and data: URLs by construction.
-    .replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-    )
-    .replace(
-      /(^|[\s(])(https?:\/\/[^\s<)]+)/g,
-      '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>',
-    );
+    .replace(/\0(\d+)\0/g, (_, i) => kept[i]);
 }
 
 export function renderMarkdown(src) {
   if (!src) return '';
 
-  const lines = escapeHtml(src).split('\n');
+  // \0 is inline()'s own mark, so none may arrive with the text.
+  const lines = escapeHtml(src).replace(/\0/g, '').split('\n');
   const out = [];
   let listType = null;      // 'ul' | 'ol' | null
   let paragraph = [];
