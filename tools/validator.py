@@ -31,8 +31,11 @@ _INJECTION_PHRASES = [
     "disregard",
 ]
 
-# Regex: HTML tag stripper
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# Regex: HTML tags, for _strip_tags(). Neither pattern may rescan a run of "<"
+# from each of its characters, or the time grows with the square of the length.
+_HTML_TAG_RE = re.compile(r"<[^<>]+>")
+# What is left of an unfinished tag: "<" straight before a letter, "/" or "!".
+_TAG_OPENER_RE = re.compile(r"(?<!<)<+(?=[A-Za-z/!])")
 
 # Regex: valid ticker — uppercase letters, digits, dot, hyphen; 1–12 chars.
 # Share-class symbols (BRK-B, BF-B, BF-A) carry a hyphen on Yahoo and yfinance
@@ -67,6 +70,9 @@ _TICKER_RE = re.compile(_TICKER_PATTERN)
 # [^<>]* closes the gap completely: it matches any run of characters that
 # doesn't itself contain a fence delimiter, so no label shape can dodge it.
 _FENCE_RE = re.compile(r"<<<[^<>]*>>>")
+# Half a delimiter: no text may hold the three brackets a real marker starts
+# and ends with.
+_BRACKET_RUN_RE = re.compile(r"<{3,}|>{3,}")
 
 # Limits
 _MAX_QUESTION_LEN = 300
@@ -121,6 +127,11 @@ def validate_ticker(s: str) -> str:
     return check
 
 
+def _strip_tags(text: str) -> str:
+    """Remove HTML tags, finished or not. "yield <5%" is not a tag and stays."""
+    return _TAG_OPENER_RE.sub("", _HTML_TAG_RE.sub("", text))
+
+
 def sanitize_question(s: str) -> str:
     """
     Strip HTML tags, neutralise forged fence delimiters, redact known
@@ -141,12 +152,12 @@ def sanitize_question(s: str) -> str:
 
     # Neutralise forged fence tokens first — same order as
     # sanitize_prompt_text() and for the same reason: this MUST run before
-    # the HTML strip below, or _HTML_TAG_RE eats the "<<<END:X>" prefix and
+    # the HTML strip below, or _HTML_TAG_RE eats the "<END:X>" inside it and
     # leaves the guard a no-op.
     cleaned = _FENCE_RE.sub("[removed]", s)
 
     # Strip HTML tags
-    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = _strip_tags(cleaned)
 
     # Redact known injection phrases — same list sanitize_prompt_text() and
     # guard_tool_output() use.
@@ -215,17 +226,18 @@ def sanitize_prompt_text(text, max_len: int = _MAX_PROMPT_TEXT_LEN,
         text = str(text)
 
     # 1. Neutralise anything resembling a fence delimiter. This MUST run before
-    #    the HTML strip, not after. _HTML_TAG_RE is <[^>]+>, which happily
-    #    matches the "<<<END:THESIS>" prefix of a fence token and leaves a bare
-    #    ">>" behind — so running it first destroys the evidence and _FENCE_RE
+    #    the HTML strip, not after. _HTML_TAG_RE is <[^<>]+>, which happily
+    #    matches the "<END:THESIS>" inside a fence token and leaves a bare
+    #    "<<>>" behind — so running it first destroys the evidence and _FENCE_RE
     #    then matches nothing. The forged fence is broken either way, but only
     #    this order breaks it *on purpose*: with the steps reversed the
     #    protection is an accident of one regex's shape, and editing that regex
     #    would silently remove it.
-    cleaned = _FENCE_RE.sub("[removed]", text)
+    cleaned = _BRACKET_RUN_RE.sub(" ", _FENCE_RE.sub("[removed]", text))
 
-    # 2. Strip HTML — same expression the question path uses.
-    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    # 2. Strip HTML — same helper the question path uses. Taking a tag out can
+    #    bring brackets together, so runs are removed once more.
+    cleaned = _BRACKET_RUN_RE.sub(" ", _strip_tags(cleaned))
 
     # 3. Redact known injection phrases — same list and same case-insensitive
     #    substitution guard_tool_output() applies to model output.

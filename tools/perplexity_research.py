@@ -1014,8 +1014,8 @@ def run_research_module(ticker: str, module: str, question: str | None = None,
     #
     # ONE call, not sanitize_prompt_text(sanitize_question(...)). Chaining them
     # reverses the order that matters: sanitize_question strips HTML first, and
-    # _HTML_TAG_RE (`<[^>]+>`) eats the `<<<END:QUESTION>` prefix of a forged
-    # fence, leaving a bare `>>`. The forged fence ends up broken either way,
+    # _HTML_TAG_RE (`<[^<>]+>`) eats the `<END:QUESTION>` inside a forged
+    # fence, leaving a bare `<<>>`. The forged fence ends up broken either way,
     # but only this order breaks it *deliberately* — chained, the protection is
     # an accident of one regex's shape, and editing that regex would silently
     # remove it. sanitize_prompt_text strips fences BEFORE tags for exactly this

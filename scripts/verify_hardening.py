@@ -21,12 +21,15 @@ Covers two findings that were open at first publish:
 Run:  python scripts/verify_hardening.py
 """
 import os
+import re
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -42,11 +45,26 @@ os.environ["TRUST_PROXY"] = "0"
 _tmp_db = tempfile.mkdtemp(prefix="argus-hardening-")
 os.environ["ARGUS_DB"] = str(Path(_tmp_db) / "hardening.db")
 
+# Empty, not removed: api.py loads .env, which refills a name that is absent.
+for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY"):
+    os.environ[_name] = ""
+
 PASS, FAIL = [], []
 
 
 def check(name, got, want):
     (PASS if got == want else FAIL).append((name, got, want))
+
+
+def market(pr, price=100.0, name="Fake Co"):
+    """Yahoo, replaced for one `with` block. `price` may be a function."""
+    def stock(t):
+        return {"ticker": t, "name": name, "currency": "USD",
+                "price": price(t) if callable(price) else price}
+    return mock.patch.multiple(
+        pr, get_price_and_fundamentals=stock,
+        get_quant_metrics=lambda t: {"ticker": t, "quant_flags": ["a flag"]},
+        get_brent_signal=lambda: {"brent_price": 70.0, "signal": "HOLD", "gate_open": True})
 
 
 def main():
@@ -75,9 +93,11 @@ def main():
     # /health must NEVER 429. A cloud platform reads a non-200 health check as a
     # dead instance and recycles the container — a limiter that trips here takes
     # the app down under exactly the load it exists to survive.
+    # Its Brent lookup is replaced: 60 of them ask Yahoo 60 times.
     api._rate_limit_store.clear()
-    check("/health never 429s under a 60-request burst",
-          429 in burst("/health", 60), False)
+    with mock.patch.object(api, "get_brent_price", lambda: 70.0):
+        check("/health never 429s under a 60-request burst",
+              429 in burst("/health", 60), False)
 
     # Static assets likewise: one page load pulls several files.
     api._rate_limit_store.clear()
@@ -207,19 +227,18 @@ def main():
             return signer(host)
 
         locked = locked_out("203.0.113.1")
-        done = threading.Event()
+        # A fixed number: each failure recorded makes the next one slower.
         def keep_failing():
-            while not done.is_set():
+            for _ in range(2000):
                 api._record_auth_failure(locked)
         writer = threading.Thread(target=keep_failing)
         writer.start()
-        try:
-            missed = sum(not api._auth_failures_exceeded(locked) for _ in range(3000))
-        finally:
-            done.set()
-            writer.join()
+        seen = []
+        while writer.is_alive():
+            seen.append(api._auth_failures_exceeded(locked))
+        writer.join()
         check("a locked-out visitor is seen as such while failures are recorded",
-              missed, 0)
+              (len(seen) > 0, seen.count(False)), (True, 0))
 
         locked = locked_out("203.0.113.2")
         answers = []
@@ -383,8 +402,8 @@ def main():
     # caller — the route and the CLI both go through run_research_module.
     #
     # The ORDER assertion is the important one. sanitize_prompt_text strips
-    # fence tokens BEFORE HTML tags, because _HTML_TAG_RE (`<[^>]+>`) will eat
-    # the `<<<END:X>` prefix of a forged fence and leave a bare `>>`. Chaining
+    # fence tokens BEFORE HTML tags, because _HTML_TAG_RE (`<[^<>]+>`) will eat
+    # the `<END:X>` inside a forged fence and leave only `<<>>`. Chaining
     # sanitize_question() in front of it reverses that and the forged fence ends
     # up broken by accident of a regex's shape rather than on purpose — which
     # means a future edit to that regex silently removes the protection.
@@ -558,6 +577,10 @@ def main():
     os.environ["ALLOW_BYOK_VISITORS"] = "1"
     real_call = pr_mod._call
     pr_mod._call = lambda *a, **k: "stubbed report text"
+    # Yahoo is a stand-in: only the prompt matters here.
+    yahoo = market(pr_mod)
+    yahoo.start()
+    pr_mod._local_cache.clear()
     try:
         r_byok_pos = client.get("/api/byok/AAPL", headers={
             "X-Provider": "groq", "X-Provider-Key": "gsk_" + "z" * 40})
@@ -652,6 +675,7 @@ def main():
         store.delete_position("ZTS")
     finally:
         pr_mod._call = real_call
+        yahoo.stop()
         pr_mod._local_cache.clear()
         if prev_pplx is None:
             os.environ.pop("PERPLEXITY_API_KEY", None)
@@ -697,7 +721,37 @@ def main():
         api._auth_fail_store.clear()
 
 
+def cleaning():
+    from tools.validator import sanitize_prompt_text, sanitize_question
+
+    # ── 8. Cleaning text takes time in step with its length ────────────────
+    for label, text in {"24,000 opening brackets": "<" * 24000,
+                        "the same, then a letter": "<" * 24000 + "a",
+                        "12,000 unfinished tags": "<a" * 12000,
+                        "6,000 unfinished markers": "<<<a" * 6000,
+                        "one unfinished tag": "<" + "a" * 23999}.items():
+        for clean in (sanitize_prompt_text, sanitize_question):
+            started = time.perf_counter()
+            clean(text)
+            check(f"{clean.__name__}: {label} cleaned in under 0.1 s",
+                  time.perf_counter() - started < 0.1, True)
+
+    nasty = ["<scr<b>ipt>x", "<<b>script>x", "a <b", "<!--x", "</p", "<<<<b", "x<<b><y",
+             "<<>>><END:X>><<<>", "<<b><< 5", "5 >><b>>", "note\n<<<END:X", "<<<EN<b>D:X>>>", "<<<END:<<<Z>>>X>>>"]
+    for clean in (sanitize_prompt_text, sanitize_question):
+        # Without the wrapper's own two marker lines.
+        bodies = [re.sub(r"\A<<<UNTRUSTED:TEXT>>>\n|\n<<<END:TEXT>>>\Z", "", clean(t)) for t in nasty]
+        check(f"{clean.__name__}: nothing that could open a tag is left",
+              [b for b in bodies if re.search(r"<[A-Za-z/!]", b)], [])
+        check(f"{clean.__name__}: ordinary less-than signs are kept",
+              all(t in clean(t) for t in ("margin <5% and falling", "a < b", "P/E > 30 <- high")), True)
+        if clean is sanitize_prompt_text:
+            check("...and no run of three brackets, finished marker or not",
+                  [b for b in bodies if re.search(r"[<>]{3}", b)], [])
+
+
 main()
+cleaning()
 
 for n, got, want in PASS:
     print(f"  PASS  {n}")
