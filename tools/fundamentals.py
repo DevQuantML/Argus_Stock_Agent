@@ -150,7 +150,11 @@ def _fetch(ticker: str) -> dict:
                          name, ticker, type(exc).__name__, exc)
             frames[name] = None
 
-    out: dict = {"ticker": ticker, "fields": {}, "fcf_series": []}
+    # "loaded" and "blank" keep a failed statement and an empty newest cell from
+    # being read as a line the company does not file.
+    out: dict = {"ticker": ticker, "fields": {}, "fcf_series": [], "blank": [],
+                 "loaded": [name for name, df in frames.items()
+                            if df is not None and not getattr(df, "empty", True)]}
 
     for field, (statement, candidates) in _FIELDS.items():
         df = frames.get(statement)
@@ -160,6 +164,9 @@ def _fetch(ticker: str) -> dict:
 
         value = _finite(series.iloc[0]) if len(series) else None
         if value is None:
+            # Exact labels only: a look-alike row is no sign the line exists.
+            if label.lower() in (c.lower() for c in candidates):
+                out["blank"].append(field)
             continue
 
         out["fields"][field] = {
@@ -257,7 +264,11 @@ def _years_between(older: dict, newer: dict, fallback: int) -> int:
 
 def fcf_growth_blocker(statements: dict, max_years: int = 4) -> str:
     """Why fcf_cagr() declined, in words the reader is shown."""
+    if "cashflow" not in (statements.get("loaded") or []):
+        return "the annual cash-flow statement did not load"
     n = len((statements.get("fcf_series") or [])[:max_years])
+    if not n:
+        return "the annual statements hold no free-cash-flow figures"
     if n < 3:
         return (f"only {n} year(s) of free cash flow are on file and a compound rate "
                 f"needs three")

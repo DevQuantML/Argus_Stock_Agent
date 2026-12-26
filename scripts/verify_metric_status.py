@@ -101,7 +101,8 @@ _STUB_CF = {"Free Cash Flow": [8e9, 7e9, 6e9, 5e9]}
 _STUB_FX = {"USDGBP=X": 0.8}
 
 
-def _stubbed(info=None, inc=None, bal=None, cf=None, drop=()) -> dict:
+def _stubbed(info=None, inc=None, bal=None, cf=None, drop=(),
+             no_statements=False) -> dict:
     """get_quant_metrics() for one made-up company."""
     the_info = {k: v for k, v in {**_STUB_INFO, **(info or {})}.items() if k not in drop}
 
@@ -119,6 +120,8 @@ def _stubbed(info=None, inc=None, bal=None, cf=None, drop=()) -> dict:
             self.income_stmt = frame(inc or _STUB_INC)
             self.balance_sheet = frame(bal or _STUB_BAL)
             self.cashflow = frame(cf or _STUB_CF)
+            if no_statements:
+                self.income_stmt = self.balance_sheet = self.cashflow = pd.DataFrame()
 
         def history(self, **_):
             return pd.DataFrame({"Close": [100.0 + (i % 2) + i * 0.01 for i in range(250)]})
@@ -264,6 +267,51 @@ def offline_checks() -> None:
     check("[blank newest cell] an older year is never borrowed", q.get("roic") is None,
           str(q.get("roic")))
 
+    # -- a value that only rounds to zero is not a debt problem --
+    q = _stubbed({"impliedSharesOutstanding": 1e14}, bal={**_STUB_BAL, "Total Debt": [0.0]})
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[value rounds to 0.00] declined with a reason about rounding",
+          s.get("state") == "unavailable" and "rounds to 0.00" in s.get("reason", ""), str(s))
+    check("[value rounds to 0.00] debt is not blamed",
+          "debt" not in s.get("reason", "").lower() and "dcf_intrinsic_value" not in q,
+          s.get("reason", ""))
+
+    # -- statements that did not load are a feed problem, not a short history --
+    q = _stubbed({"freeCashflow": 8e9}, drop=("revenueGrowth",), no_statements=True)
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[no statements] the DCF gap is transient and says they did not load",
+          s.get("nature") == TRANSIENT and "did not load" in s.get("reason", "")
+          and "year(s)" not in s.get("reason", ""), str(s))
+    check("[no statements] it is not passed on as a finding",
+          not any(f.startswith("dcf not formed") for f in q.get("quant_flags", [])))
+    q = _stubbed({"freeCashflow": 8e9}, cf={"Operating Cash Flow": [9e9]},
+                 drop=("revenueGrowth",))
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[loaded, no free cash flow line] stays structural with its own reason",
+          s.get("nature") == STRUCTURAL and "no free-cash-flow figures" in s.get("reason", ""),
+          str(s))
+
+    # -- an operating-income row whose newest cell is blank --
+    blank = {**_STUB_INC, "Operating Income": [_NAN, 1.9e10], "EBIT": [_NAN, 1.8e10]}
+    for label, info in (("payments company", {"sector": "Financial Services",
+                                              "industry": "Credit Services"}),
+                        ("industrial", {})):
+        q = _stubbed(info, inc=blank)
+        s = (q.get("metric_status") or {}).get("roic", {})
+        check(f"[blank newest cell, {label}] ROIC is transient and says it is blank",
+              s.get("nature") == TRANSIENT and "blank" in s.get("reason", "")
+              and "carries no" not in s.get("reason", ""), str(s))
+        check(f"[blank newest cell, {label}] not the bank signature",
+              q.get("fcf_yield") is not None and q.get("dcf_intrinsic_value") is not None,
+              str(q.get("missing_metrics")))
+    bank = {"Pretax Income": [2e10], "Tax Provision": [4e9],
+            "Other Non Operating Income Expenses": [_NAN]}
+    q = _stubbed({"sector": "Financial Services", "industry": "Banks - Diversified"}, inc=bank)
+    natures = {m: (q.get("metric_status") or {}).get(m, {}).get("nature")
+               for m in ("roic", "fcf_yield", "dcf")}
+    check("[no operating-income row] a financial filer is still read as a bank",
+          set(natures.values()) == {UNSUPPORTED}, str(natures))
+
     # -- true reasons: very high growth --
     q = _stubbed({"earningsGrowth": 1.2})
     reason = (q.get("metric_status") or {}).get("peg_ratio", {}).get("reason", "")
@@ -272,6 +320,13 @@ def offline_checks() -> None:
     check("[120% growth] no unchecked cause is claimed",
           not any(w in text.lower() for w in ("prior-year base", "base-effect", "base effect",
                                               "recovery")), text)
+
+    for pe in (150.0, -5.0):
+        q = _stubbed({"earningsGrowth": 1.2, "forwardPE": pe})
+        reason = (q.get("metric_status") or {}).get("peg_ratio", {}).get("reason", "")
+        check(f"[120% growth, P/E {pe:.0f}] no effect on the ratio is asserted",
+              "120%" in reason and "toward 0" not in reason
+              and "undervalued" not in reason, reason)
 
     # -- the statement cache stays bounded --
     fundamentals._cache.clear()

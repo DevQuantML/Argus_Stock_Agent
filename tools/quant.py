@@ -628,7 +628,10 @@ def get_quant_metrics(ticker: str) -> dict:
         # The missing row is the signal; the sector is the corroboration that
         # stops an industrial with a feed gap being told its cash flow does not
         # apply to it.
-        is_bank_filer = op_income is None and income_loaded and is_financial_sector
+        # A row whose newest cell is blank is still a row, so not the bank tell.
+        op_blank = "operating_income" in ((stmts or {}).get("blank") or [])
+        is_bank_filer = (op_income is None and not op_blank and income_loaded
+                         and is_financial_sector)
 
         # (b) The insurer tell — the industry label, because the bank tell does
         # not fire here. A carrier DOES file an operating-income row, so it slid
@@ -721,6 +724,11 @@ def get_quant_metrics(ticker: str) -> dict:
                          "Nothing here will change it; ROIC for this business needs a source "
                          "that models financials separately.",
                          sector=sector)
+            elif op_blank:
+                gaps.gap("roic", TRANSIENT,
+                         "The operating-income figure for the newest year is blank in Yahoo's "
+                         "income statement, and an older year is not used in its place.",
+                         "Clears once Yahoo fills in the newest year's figure.")
             elif op_income is None and income_loaded:
                 # Statement present, row absent, and nothing says this is a
                 # financial. Structural, not unsupported: ROIC is perfectly
@@ -877,8 +885,7 @@ def get_quant_metrics(ticker: str) -> dict:
             # "cap and carry on" the way the DCF projection does.
             gaps.gap("peg_ratio", METHODOLOGICAL,
                      f"Reported {growth_field} is {eps_growth * 100:.0f}%/yr, above the "
-                     f"{_MAX_PEG_GROWTH * 100:.0f}%/yr up to which PEG is read. At that "
-                     f"denominator it collapses toward 0.0 and would read as deeply undervalued.",
+                     f"{_MAX_PEG_GROWTH * 100:.0f}%/yr up to which PEG is read.",
                      f"Returns once growth settles below {_MAX_PEG_GROWTH * 100:.0f}%/yr.")
             result["quant_flags"].append(
                 f"PEG skipped — reported growth is {eps_growth * 100:.0f}%/yr; above "
@@ -969,6 +976,11 @@ def get_quant_metrics(ticker: str) -> dict:
                      "Yahoo did not report a share count, so enterprise value cannot be reduced "
                      "to a per-share figure.",
                      "Usually returns on the next fundamentals refresh.")
+        elif growth is None and "cashflow" not in ((stmts or {}).get("loaded") or []):
+            gaps.gap("dcf", TRANSIENT,
+                     f"No growth rate could be worked out: {fcf_growth_blocker(stmts)}, and no "
+                     f"revenue growth was reported as a fallback.",
+                     "Usually a feed gap — the statement cache refreshes every 15 minutes.")
         elif growth is None:
             gaps.gap("dcf", STRUCTURAL,
                      f"No defensible growth rate: {fcf_growth_blocker(stmts)}, and no revenue "
@@ -997,12 +1009,20 @@ def get_quant_metrics(ticker: str) -> dict:
             g_applied = max(min(growth, _MAX_GROWTH_RATE), -_MAX_GROWTH_RATE)
             dcf_result = _compute_dcf(fcf_market, growth, wacc, net_debt_market, shares, units)
             intrinsic = dcf_result["intrinsic_value"] if dcf_result else None
-            if intrinsic is not None and intrinsic <= 0:
+            # The sign is read before rounding: a tiny value is not a debt problem.
+            raw = _intrinsic(fcf_market, g_applied, wacc, net_debt_market, shares)
+            if raw is not None and raw <= 0:
                 gaps.gap("dcf", STRUCTURAL,
                          "Net debt is larger than the present value of the projected cash "
                          "flows, so this model leaves nothing per share for shareholders.",
                          "Returns once net debt falls, or cash flow or its growth rises, far "
                          "enough for the present value to exceed the debt.")
+            elif intrinsic is not None and intrinsic <= 0:
+                gaps.gap("dcf", METHODOLOGICAL,
+                         f"The model's value per share is above zero but rounds to 0.00 "
+                         f"{quote_ccy or ''}".rstrip() + ", too small to state.",
+                         "Returns once the value per share is large enough to show at two "
+                         "decimal places.")
             elif dcf_result:
                 dcf_result["assumptions"]["shares_source"] = shares_source
                 result["dcf_intrinsic_value"] = intrinsic
