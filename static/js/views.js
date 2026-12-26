@@ -206,7 +206,7 @@ export const SIGNIN_NOTES = {
   busy:        'Too many sign-in attempts from this connection. Wait five minutes and try again.',
   closed:      'New accounts are full at the moment. The free tools below still work.',
   unavailable: 'Google sign-in is not set up on this server.',
-  expired:     'Your session has ended. Sign in again to continue.',
+  expired:     'Your session has ended. Sign in or unlock again to continue.',
 };
 
 export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisitor, onSelfKey } = {}) {

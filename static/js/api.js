@@ -25,6 +25,7 @@ export const auth = {
   hr: null,            // {runs_total, runs_used, runs_left, exhausted, slots} — the HR preview key
   user: null,          // {name, email} — someone signed in with Google
   google: false,       // whether "Continue with Google" is set up on this server
+  leaving: false,      // a sign-out is in flight, so a refusal is expected
 
   has()     { return auth.authenticated; },
   isOwner() { return auth.tier === 'owner'; },
@@ -131,6 +132,7 @@ export const auth = {
        report as "signed out" on a machine someone else can reach, and a guest
        key exists precisely to be used on someone else's machine. */
     let confirmed = false;
+    auth.leaving = true;
     try {
       await request('/api/session', { method: 'DELETE' });
       confirmed = true;
@@ -138,6 +140,7 @@ export const auth = {
       confirmed = Boolean(err && err.status === 401);   // already gone counts
     }
     auth._apply(null);
+    auth.leaving = false;
     if (confirmed) forgetLocalHistory();
     return confirmed;
   },
@@ -291,16 +294,23 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON or empty */ }
 
+  /* app.js ends the session, whichever call found out. A browser drops a cookie
+     once its time is up, and the server then answers as it would a stranger, so
+     while this page believes it is signed in any refusal ends the session.
+     Unlocking and signing out answer for themselves. */
+  const signedIn = auth.authenticated && !auth.leaving;
+  const unlocking = path === '/api/session' && method !== 'GET';
+  const expired = () => window.dispatchEvent(new CustomEvent('argus:expired'));
+
   if (!res.ok) {
     const failed = describe(res.status, data);
-    /* app.js ends the session, whichever call found out. A refused unlock is
-       not one: nobody was signed in with that key. */
-    if (failed.kind === 'expired' && !(method === 'POST' && path === '/api/session')) {
-      window.dispatchEvent(new CustomEvent('argus:expired'));
+    if (!unlocking && !auth.leaving && (failed.kind === 'expired' || (signedIn && res.status === 401))) {
+      expired();
     }
     throw failed;
   }
   if (!data)   throw new ApiError('Server returned an empty response.', { status: res.status });
+  if (signedIn && path === '/api/session' && method === 'GET' && data.authenticated === false) expired();
 
   return data;
 }

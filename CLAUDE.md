@@ -1157,6 +1157,12 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
 - **A customer's AI key lives in `state.selfKey`**, in memory only, the same rule
   as an anonymous visitor's. For every tier, a confirmed sign-out, an ended
   session or deleting the account reloads the page, so nothing stays on screen.
+  The one exception is the sign-out after the last preview run: `forgetBook()`
+  takes the book off the page and leaves that run's result to be read.
+- **A session can end without saying so.** A browser drops a cookie once its time
+  is up, so while the page believes it is signed in, `api.js` treats any 401, or
+  `authenticated: false` from `GET /api/session`, as the end. The answers to
+  signing in and out are not counted.
 - **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
   or sending anything new about them means changing it in the same commit.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket

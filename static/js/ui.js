@@ -486,7 +486,10 @@ export function renderWatchFooter(rows, totals) {
   }
 
   const pnl = $('watch-pnl');
-  if (pnl && totals) {
+  if (pnl && !totals) {               // no book, so no figure left from one
+    pnl.textContent = '—';
+    pnl.className = 'tabnum dim';
+  } else if (pnl) {
     const v = num(totals.unrealized_pnl);
     const p = num(totals.unrealized_pnl_pct);
     pnl.textContent = v === null ? '—'
@@ -1971,14 +1974,14 @@ function paragraphs(text) {
 
 export function showHrWelcome() {
   return new Promise((resolve) => {
-    const { ov, box } = modal(`
+    const { ov, box, close } = modal(`
       <div class="mdl-hd"><span>${escapeHtml(HR_WELCOME_TITLE)}</span><button data-close type="button">✕</button></div>
       <div class="mdl-b">${paragraphs(HR_WELCOME_BODY)}</div>
       <div class="mdl-f">
         <button class="btn" data-ok type="button">LET'S GO ▸</button>
       </div>`, { wide: false });
     let done = false;
-    const finish = () => { if (done) return; done = true; resolve(); };
+    const finish = () => { if (done) return; done = true; close(); resolve(); };
     box.querySelector('[data-ok]').onclick = finish;
     box.querySelector('[data-close]').onclick = finish;
     ov.addEventListener('click', (e) => { if (e.target === ov) finish(); });
@@ -1997,14 +2000,14 @@ export function showHrFarewell() {
     // offers no quiet dismiss button. Escape and a backdrop click still
     // work (see the function comment above for why they must), but there
     // is no X to casually click past without reading it.
-    const { ov, box } = modal(`
+    const { ov, box, close } = modal(`
       <div class="mdl-hd"><span>${escapeHtml(HR_FAREWELL_TITLE)}</span></div>
       <div class="mdl-b">${paragraphs(HR_FAREWELL_BODY)}</div>
       <div class="mdl-f">
         <button class="btn" data-ok type="button">${escapeHtml(HR_FAREWELL_BUTTON)}</button>
       </div>`, { wide: false });
     let done = false;
-    const finish = () => { if (done) return; done = true; resolve(); };
+    const finish = () => { if (done) return; done = true; close(); resolve(); };
     box.querySelector('[data-ok]').onclick = finish;
     ov.addEventListener('click', (e) => { if (e.target === ov) finish(); });
     document.addEventListener('keydown', function onKey(e) {

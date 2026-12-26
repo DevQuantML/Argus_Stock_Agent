@@ -346,12 +346,22 @@ function showTab(sym) {
   const t = state.tabs.find(x => x.sym === sym);
   if (!t) return;
   state.active = sym;
-  ui.clearOut();
-  $('out').innerHTML = t.html;
+  const host = state.busy && sym !== state.ticker ? freshHost() : $('out');
+  host.innerHTML = t.html;
   wireChartControls();
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
   ui.setStatus('COMPLETE', 'ok');
+}
+
+/* Empties the pane for a view or another tab and returns a box to draw it in.
+   A run still writing appends after the box, so the two can be told apart. */
+function freshHost() {
+  const box = el('div');
+  box.dataset.aside = '';
+  ui.clearOut();
+  $('out').appendChild(box);
+  return box;
 }
 
 function closeTab(sym) {
@@ -725,6 +735,35 @@ async function refreshTier() {
   } catch { /* display only — a failure here changes no entitlement */ }
 }
 
+/* Takes the book off the page and out of memory, keeping only the run just
+   made. The session is already gone, so paintAll() draws a visitor's page. */
+function forgetBook() {
+  const sym = state.ticker;
+  if (state.view === 'research' && state.active === sym) cacheTab(sym);
+  state.tabs = state.tabs.filter(t => t.sym === sym);
+  for (const t of state.tabs) {
+    // A view or another tab opened while the run was still writing.
+    const page = document.createElement('template');
+    page.innerHTML = t.html;
+    page.content.querySelectorAll('[data-aside]').forEach(n => n.remove());
+    t.html = page.innerHTML;
+  }
+
+  state.info = null;
+  state.portfolio = [];
+  state.totals = null;
+  state.profile = null;
+  ui.setGeoPriority([]);
+  ui.closeInspector();
+  $('insp-title').textContent = 'INSPECTOR://—';
+  $('insp-body').textContent = '';
+  paintAll();
+
+  setViewChrome('research');
+  if (state.tabs.length) showTab(sym);
+  else { state.active = null; ui.renderTabs([], null); ui.clearOut(); welcome(); }
+}
+
 /* used <= prevUsed covers both "nothing new" (a failed/skipped stage, or a
    duplicate refreshTier() call — see above) and "a refund put it back below
    where it was" (an already-billed run's mid-flight failure never refunds,
@@ -738,7 +777,8 @@ async function announceHrRunIfNew(prevUsed, hr) {
   if (hr.exhausted || used >= (hr.runs_total || 5)) {
     await ui.showHrFarewell();
     const done = await api.auth.signOut();
-    ui.renderKeyState('visitor', null);
+    // No reload: the result of this run is still to be read.
+    forgetBook();
     ui.toast(done ? 'Signed out — thanks again for taking a look.'
                   : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
              done ? 'success' : 'warn', done ? 4000 : 9000);
@@ -807,6 +847,9 @@ async function research(rawSym, { paid = true, question } = {}) {
        no ticker-binding to check — those all belong to the guest-budget
        system this caller was never part of. */
     if (hasSelfKey) {
+      // A customer's run needs no session on the server, so ask first whether
+      // theirs has ended. Then nobody else at this screen can spend their key.
+      if (api.auth.has() && !await api.auth.refresh()) return;
       await runSelfKeyResearch(sym, question, o);
       cacheTab(sym);
       return;
@@ -1715,14 +1758,13 @@ async function showView(name) {
   setViewChrome(name);
   ui.closeInspector();
 
-  const out = $('out');
   if (name === 'research') {
     ui.setStatus(state.active ? 'COMPLETE' : 'READY', state.active ? 'ok' : '');
     if (state.active) showTab(state.active); else { ui.clearOut(); welcome(); }
     return;
   }
   ui.setStatus(name.toUpperCase(), '');
-  out.innerHTML = '';
+  const out = freshHost();
 
   /* A visitor has no session, so both of these views would 401 and print an
      error. They are not doing anything wrong — they simply are not the owner —
