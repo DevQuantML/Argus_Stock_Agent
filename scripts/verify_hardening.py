@@ -1580,6 +1580,10 @@ def _check_portfolio_totals(api, owner):
     portfolio, analytics, looked_up = ask({**aapl, **unnamed}, rates)
     check("a holding in an unknown currency beside a dollar one is left out",
           sums(portfolio, analytics), [[20000.0, 25000.0, 5000.0, 25.0, "USD", False, ["XYZ"]]] * 2)
+    portfolio, analytics, looked_up = ask({**tesco, **unnamed}, rates)
+    check("...and beside a London one, without turning the total into dollars",
+          (sums(portfolio, analytics), looked_up),
+          ([[300.0, 537.0, 237.0, 79.0, "GBP", False, ["XYZ"]]] * 2, []))
     portfolio, analytics, looked_up = ask(unnamed, rates)
     check("a book all in one unknown currency is added up, and names none",
           sums(portfolio, analytics), [[50.0, 60.0, 10.0, 20.0, None, False, []]] * 2)

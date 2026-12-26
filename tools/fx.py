@@ -173,14 +173,14 @@ def one_currency(codes: Iterable[str | None]) -> tuple[str | None, dict[str | No
     """The currency to add up holdings quoted in `codes` in, and for each code
     the factor that takes an amount quoted in it there.
 
-    That is the main currency they share, else US dollars. A code whose rate did
-    not load has no factor, and neither has an unknown one beside a known one.
+    That is the main currency the known ones share, else US dollars. A code whose
+    rate did not load has no factor, and neither has an unknown one beside them.
     """
     units = {code: main_unit(None, code)[1:] for code in codes}
-    mains = {main for main, _ in units.values()}
+    mains = {main for main, _ in units.values() if main}
     total = "USD" if len(mains) > 1 else next(iter(mains), None)
 
-    foreign = [main for main in mains if main and main != total]
+    foreign = [main for main in mains if main != total]
     with ThreadPoolExecutor(max_workers=8) as pool:
         found = dict(zip(foreign, pool.map(lambda main: rate(main, total), foreign)))
     rates = {total: 1.0, **{main: got["rate"] for main, got in found.items() if got}}
