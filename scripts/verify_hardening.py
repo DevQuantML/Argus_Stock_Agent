@@ -795,8 +795,16 @@ for (const [name, src] of Object.entries(cases)) out[name] = renderMarkdown(src)
 let t = performance.now();
 renderMarkdown('['.repeat(30000));
 out.__ms = performance.now() - t;
+for (const [name, mark] of [['__stars', '*'], ['__ticks', '`']]) {
+  t = performance.now();
+  renderMarkdown('https://a.test/' + mark.repeat(30000) + 'x');
+  out[name] = performance.now() - t;
+}
 console.log(JSON.stringify(out));
 """
+
+
+_AFTER_AN_ADDRESS = (".", ",", ";", ":", "!", "?")
 
 
 def _check_markdown_links():
@@ -819,6 +827,19 @@ def _check_markdown_links():
         "citation": "claim [a [1](https://a.test)",
         "script": "[a](javascript:alert(1)) [b](data:text/html,x)",
         "nul": "\x000\x00 [a](https://a.test) \x000\x00",
+        "stop_after_bold": "**Source: https://a.test/page**.",
+        "comma_after_bold": "**see https://a.test/y**, then",
+        "colon_after_bold": "**Link: https://a.test/x**: details",
+        "stop_after_italic": "*see https://a.test/x*.",
+        "stop_after_code": "run `curl https://a.test/x`.",
+        **{f"after{i}": f"See https://a.test/x{mark} then"
+           for i, mark in enumerate(_AFTER_AN_ADDRESS)},
+        "inside": "https://a.test/v1.2/a?b=1,2;c:d!e&f=g_h",
+        "amp_end": "https://a.test/x?a=1& then",
+        "as_written": "[a](https://a.test/x.) [b](https://a.test/y?)",
+        "apostrophe": "[McDonald's](https://en.wikipedia.org/wiki/McDonald's)",
+        "bare_apostrophe": "See https://a.test/McDonald's.",
+        "quoted": "see (https://a.test/x') now",
     }
     with tempfile.TemporaryDirectory(prefix="argus-md-") as tmp:
         src = Path(__file__).resolve().parent.parent / "static" / "js" / "md.js"
@@ -831,6 +852,7 @@ def _check_markdown_links():
         return
     out = json.loads(run.stdout)
     ms = out.pop("__ms")
+    long_marks = {n: out.pop(n) for n in ("__stars", "__ticks")}
 
     # An address: http(s), no quote, space, < or >, as the browser reads it.
     address = re.compile(r"""https?://[^\s"'<>]+""")
@@ -857,6 +879,35 @@ def _check_markdown_links():
     check("a link's label is still styled", "<strong>bold</strong> name</a>" in out["styled_label"], True)
     check("script and data addresses are not linked", hrefs["script"], [])
     check("30,000 [ characters render in under 0.1 s", ms < 100, True)
+    check("30,000 * inside an address render in under 0.1 s", long_marks["__stars"] < 100, True)
+    check("30,000 ` inside an address render in under 0.1 s", long_marks["__ticks"] < 100, True)
+
+    link = lambda href: ('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
+                         % (href, href))
+    for name, want in (
+        ("stop_after_bold", f"<strong>Source: {link('https://a.test/page')}</strong>."),
+        ("comma_after_bold", f"<strong>see {link('https://a.test/y')}</strong>, then"),
+        ("colon_after_bold", f"<strong>Link: {link('https://a.test/x')}</strong>: details"),
+        ("stop_after_italic", f"<em>see {link('https://a.test/x')}</em>."),
+        ("stop_after_code", f"run <code>curl {link('https://a.test/x')}</code>."),
+    ):
+        check(f"md.js {name}: marks and punctuation stay outside the link",
+              out[name], f"<p>{want}</p>")
+    for i, mark in enumerate(_AFTER_AN_ADDRESS):
+        check(f"a {mark} after a bare address stays outside the link",
+              out[f"after{i}"], f"<p>See {link('https://a.test/x')}{mark} then</p>")
+    check("the same characters inside an address stay", hrefs["inside"],
+          ["https://a.test/v1.2/a?b=1,2;c:d!e&amp;f=g_h"])
+    check("an & at the end of an address stays whole", hrefs["amp_end"],
+          ["https://a.test/x?a=1&amp;"])
+    check("a link's address is taken as written", hrefs["as_written"],
+          ["https://a.test/x.", "https://a.test/y?"])
+    check("an apostrophe in a link's address is encoded", hrefs["apostrophe"],
+          ["https://en.wikipedia.org/wiki/McDonald%27s"])
+    check("an apostrophe in a bare address is encoded",
+          (hrefs["bare_apostrophe"], "McDonald&#39;s</a>." in out["bare_apostrophe"]),
+          (["https://a.test/McDonald%27s"], True))
+    check("a closing quote stays outside a bare address", hrefs["quoted"], ["https://a.test/x"])
 
 
 main()

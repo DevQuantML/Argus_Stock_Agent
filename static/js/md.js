@@ -19,10 +19,23 @@ export function escapeHtml(str) {
 
 /* Both link forms: [label](address), or a bare address after a space or "(".
    The label has no bracket in it, which keeps a long run of "[" quick. */
-const ADDRESS = String.raw`https?:\/\/(?:&amp;|[^\s)&<>"'\0])+`;
+const ADDRESS = String.raw`https?:\/\/(?:&amp;|&#39;|[^\s)&<>"'\0])+`;
 const LINK = new RegExp(String.raw`\[([^\[\]]+)\]\((${ADDRESS})\)|(^|[\s(])(${ADDRESS})`, 'g');
 
-const openLink = (href) => `<a href="${href}" target="_blank" rel="noopener noreferrer">`;
+const openLink = (address) =>
+  `<a href="${address.replace(/&#39;/g, '%27')}" target="_blank" rel="noopener noreferrer">`;
+
+/* Where a bare address stops: closing marks and sentence punctuation at its end
+   belong to the text around it. Counted from the end, so a long run of marks
+   stays quick. An "&amp;" is part of the address, ";" and all. */
+function addressEnd(bare) {
+  let end = bare.length;
+  for (;;) {
+    if (bare.endsWith('&#39;', end)) end -= 5;
+    else if ('*`.,;:!?'.includes(bare[end - 1]) && !bare.endsWith('&amp;', end)) end -= 1;
+    else return end;
+  }
+}
 
 /* Inline formatting. Runs on already-escaped text, so any < > in the source
    is inert by this point and only our own markup survives.
@@ -36,10 +49,10 @@ function inline(text) {
     .replace(LINK, (whole, label, url, before, bare) => {
       // Only http(s) links — blocks javascript: and data: URLs by construction.
       if (url) return `${keep(openLink(url))}${label}</a>`;
-      // Trailing stars and backticks close the markup around the address.
-      const tail = bare.match(/[*`]*$/)[0];
-      const href = bare.slice(0, bare.length - tail.length);
-      return before + keep(`${openLink(href)}${href}</a>`) + tail;
+      const end = addressEnd(bare);
+      const address = bare.slice(0, end);
+      if (address.endsWith('//')) return whole;     // nothing but the scheme
+      return before + keep(`${openLink(address)}${address}</a>`) + bare.slice(end);
     })
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
