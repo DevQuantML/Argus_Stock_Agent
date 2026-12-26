@@ -591,7 +591,7 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
 .mdl{
   width:540px;max-width:100%;max-height:88vh;overflow-y:auto;
   background:var(--bg-panel);border:1px solid var(--border-hi);
-  box-shadow:0 20px 60px rgba(0,0,0,.8);
+  box-shadow:0 20px 60px rgba(0,0,0,.8);outline:none;
 }
 .mdl.sm{width:400px;}
 .mdl-hd{
@@ -732,6 +732,12 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
 }
 @media(max-width:560px){
   .brand-v,.hdr-key{display:none;}
+  .qgrid{grid-template-columns:1fr;}
+  #cmdbar{gap:6px;}
+  .kbd{display:none;}
+  #toasts{left:10px;right:10px;bottom:10px;max-width:none;}
+}
+@media(max-width:820px){
   /* One row cannot hold the tabs and the buttons: they overlapped, and CONFIG
      could not be tapped. Name and settings on top, everything else below. */
   #hdr{height:auto;flex-basis:auto;flex-wrap:wrap;gap:0 6px;}
@@ -740,10 +746,6 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
   .hdr-r .btn-g{white-space:nowrap;}
   #btn-brent,#btn-watch,.views{order:1;}
   .views{flex:1 0 auto;justify-content:space-between;height:32px;padding-left:0;}
-  .qgrid{grid-template-columns:1fr;}
-  #cmdbar{gap:6px;}
-  .kbd{display:none;}
-  #toasts{left:10px;right:10px;bottom:10px;max-width:none;}
 }
 
 @media(prefers-reduced-motion:reduce){
@@ -929,6 +931,9 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
 .ed-row.head{font-size:8px;color:var(--txt-muted);letter-spacing:.08em;padding-bottom:6px;}
 .ed-row.wl{grid-template-columns:100px 1fr 30px;}
 .ed-i{padding:5px 7px;font-size:10px;}
+/* The headings name the boxes. On a phone there are none, so each box shows its own label. */
+.ed-f{display:contents;}
+.ed-f span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
 .ed-i:disabled{opacity:.65;cursor:not-allowed;}
 .ed-t{color:var(--white);font-weight:700;font-size:11px;}
 .ed-a{display:flex;gap:4px;justify-content:flex-end;}
@@ -944,6 +949,10 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
   .pf-why{text-align:left;}
   .ed-row{grid-template-columns:1fr 1fr;}
   .ed-row.head{display:none;}
+  .ed-f{display:block;}
+  .ed-f span{position:static;display:block;width:auto;height:auto;clip-path:none;
+    font-size:9px;letter-spacing:.08em;color:var(--txt-muted);text-transform:uppercase;padding:2px 0;}
+  .ed-row [data-l]::before{content:attr(data-l) ' ';font-size:9px;color:var(--txt-muted);}
   .ob-row{grid-template-columns:1fr;gap:4px;}
   .ol-band{grid-template-columns:1fr;}
   .views{margin-left:0;}

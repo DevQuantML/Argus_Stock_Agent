@@ -207,6 +207,7 @@ export const SIGNIN_NOTES = {
   closed:      'New accounts are full at the moment. The free tools below still work.',
   unavailable: 'Google sign-in is not set up on this server.',
   expired:     'Your session has ended. Sign in or unlock again to continue.',
+  unchecked:   'ARGUS could not check whether you are signed in. Reload the page to try again.',
 };
 
 export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisitor, onSelfKey } = {}) {
@@ -943,6 +944,7 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
     positions = (await api.getPositions()).positions;
     watch     = (await api.getWatchlist()).watchlist;
   } catch (err) { host.appendChild(el('div', 'dim', err.message)); return; }
+  if (!host.isConnected) return;            // left while it loaded
 
   /* A guest reads this page; they do not edit it. The server refuses their
      writes with a 403 regardless, so this is about not offering a control that
@@ -1204,7 +1206,8 @@ async function paintAccounts(box) {
     const row = el('div', `ed-row ac${a.suspended ? ' gk-dead' : ''}`);
     row.appendChild(el('span', 'ed-t', a.email));
     row.appendChild(el('span', 'rq-note', a.name || '—'));
-    row.appendChild(el('span', 'rq-note', a.suspended ? 'suspended' : (a.last_login_at || '').slice(0, 10)));
+    row.appendChild(el('span', 'rq-note', a.suspended ? 'suspended' : (a.last_login_at || '').slice(0, 10)))
+      .dataset.l = 'LAST SIGNED IN';
     const btn = el('button', a.suspended ? 'btn-g' : 'btn-danger', a.suspended ? 'RESTORE' : 'SUSPEND');
     btn.type = 'button';
     btn.onclick = async () => {
@@ -1427,9 +1430,9 @@ async function paintKeys(box) {
     const when = k.revoked ? 'revoked'
                : k.expired ? 'expired'
                : relWhen(k.expires_at);
-    row.appendChild(el('span', 'rq-note', when));
-    row.appendChild(el('span', 'rq-note', k.dive_ticker || '—'));
-    row.appendChild(el('span', 'rq-note', `${k.modules_used}/${k.modules_total}`));
+    row.appendChild(el('span', 'rq-note', when)).dataset.l = 'EXPIRES';
+    row.appendChild(el('span', 'rq-note', k.dive_ticker || '—')).dataset.l = 'DIVE';
+    row.appendChild(el('span', 'rq-note', `${k.modules_used}/${k.modules_total}`)).dataset.l = 'USED';
 
     const acts = el('div', 'ed-a');
     if (!dead) {
@@ -1466,27 +1469,42 @@ function rowHead(cols) {
   return r;
 }
 
+export const noPrice = (sym) =>
+  `No price found for ${sym}. Use the ticker symbol, not the company name: Apple is AAPL. `
+  + 'Indian listings need .NS (NSE) or .BO (BSE).';
+
+/* Whether to go on and save a ticker. Only a clear "no price" is worth a question. */
+export async function hasPrice(sym) {
+  const d = await api.getQuant(sym).catch(() => null);
+  return !d || (d.stock?.price ?? null) !== null
+    || ui.confirmAction('NO PRICE FOUND', noPrice(sym), 'SAVE ANYWAY');
+}
+
 function positionRow(ticker, p, onChanged, isNew = false, readOnly = false) {
   const r = el('div', 'ed-row');
-  const f = (val, type, ph, w) => {
+  const f = (name, val, type, ph) => {
     const i = el('input', 'inp ed-i');
     i.type = type; i.value = val ?? ''; i.placeholder = ph || '';
     if (type === 'date') i.max = new Date().toISOString().slice(0, 10);
+    const cell = el('label', 'ed-f');
+    cell.append(el('span', null, name), i);
+    r.append(cell);
     return i;
   };
-  const tIn = f(ticker, 'text', 'TICKER');
+  const tIn = f('Ticker', ticker, 'text', 'TICKER');
   tIn.style.textTransform = 'uppercase';
   tIn.disabled = !isNew;
-  const sh   = f(p.shares, 'number', 'shares');
-  const cost = f(p.avg_cost, 'number', 'avg cost');
-  const date = f(p.buy_date, 'date');
-  const stop = f(p.stop_loss, 'number', 'stop');
-  const trim = f(p.trim_at, 'number', 'trim');
-  r.append(tIn, sh, cost, date, stop, trim);
+  const boxes = {
+    shares:    f('Shares', p.shares, 'number', 'shares'),
+    avg_cost:  f('Avg cost', p.avg_cost, 'number', 'avg cost'),
+    buy_date:  f('Buy date', p.buy_date, 'date'),
+    stop_loss: f('Stop', p.stop_loss, 'number', 'stop'),
+    trim_at:   f('Trim', p.trim_at, 'number', 'trim'),
+  };
 
   // A guest sees the book exactly as it is, and cannot edit a field of it.
   if (readOnly) {
-    [tIn, sh, cost, date, stop, trim].forEach(n => { n.disabled = true; });
+    r.querySelectorAll('input').forEach(n => { n.disabled = true; });
     return r;
   }
 
@@ -1496,14 +1514,18 @@ function positionRow(ticker, p, onChanged, isNew = false, readOnly = false) {
   save.onclick = async () => {
     const t = (tIn.value || '').trim().toUpperCase();
     if (!t) { ui.toast('Ticker required.', 'warn'); return; }
+    const stored = tIn.disabled;            // the row shows what the server has
     const body = { ticker: t };
-    if (sh.value !== '')   body.shares    = Number(sh.value);
-    if (cost.value !== '') body.avg_cost  = Number(cost.value);
-    if (date.value !== '') body.buy_date  = date.value;
-    if (stop.value !== '') body.stop_loss = Number(stop.value);
-    if (trim.value !== '') body.trim_at   = Number(trim.value);
+    for (const [key, i] of Object.entries(boxes)) {
+      // The browser reports a half-typed number or date as an empty box.
+      if (i.validity.badInput) { ui.toast('One of the boxes is not a number or a full date.', 'warn'); return; }
+      if (i.value !== '') body[key] = i.type === 'number' ? Number(i.value) : i.value;
+      else if (stored) body[key] = null;    // emptied, so clear it
+    }
     try {
-      await api.savePosition(body);
+      if (!stored && !await hasPrice(t)) return;
+      const saved = (await api.savePosition(body)).positions?.[t];
+      if (saved) for (const [key, i] of Object.entries(boxes)) i.value = saved[key] ?? '';
       tIn.disabled = true;
       ui.toast(`${t} saved.`, 'success', 2200);
       onChanged && onChanged();
@@ -1513,8 +1535,9 @@ function positionRow(ticker, p, onChanged, isNew = false, readOnly = false) {
   del.type = 'button'; del.title = 'Delete';
   del.onclick = async () => {
     const t = (tIn.value || '').trim().toUpperCase();
-    if (!t) { r.remove(); return; }
-    try { await api.delPosition(t); r.remove(); ui.toast(`${t} removed.`, 'success', 2200); onChanged && onChanged(); }
+    if (!tIn.disabled) { r.remove(); return; }       // never saved
+    if (!await ui.confirmDelete(t)) return;
+    try { await api.delPosition(t); r.remove(); ui.toast(`${t} deleted from your holdings.`, 'success', 2200); onChanged && onChanged(); }
     catch (err) { ui.toast(err.message, 'error'); }
   };
   actions.append(save, del);

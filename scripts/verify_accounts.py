@@ -740,6 +740,12 @@ def limits(api, store):
               post("TOP", buy_date="2020-01-01", **top), 200)
         check(f"{who}: so are the negative ones",
               post("LOW", buy_date="2020-01-01", **{k: -v for k, v in top.items()}), 200)
+        # The profile page clears an emptied box by sending null.
+        post("TOP", stop_loss=None, buy_date=None)
+        held = client.get("/api/positions").json()["positions"]["TOP"]
+        check(f"{who}: a null clears that field and no other",
+              [held[k] for k in ("stop_loss", "buy_date", "trim_at")], [None, None, 1e9])
+        post("TOP", stop_loss=1e9, buy_date="2020-01-01")
         for held in ("LOW", "TOP"):
             api._rate_limit_store.clear()
             r = client.get("/api/portfolio/analytics")

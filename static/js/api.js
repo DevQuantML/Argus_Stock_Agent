@@ -297,7 +297,7 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
       if (err && err.name === 'AbortError') {
         throw new ApiError('Cancelled.', { kind: 'aborted' });
       }
-      throw new ApiError('Cannot reach the server. Is uvicorn still running?', { kind: 'network' });
+      throw new ApiError('Cannot reach the server. Check your connection and try again.', { kind: 'network' });
     }
     const waking = res.status === 503 && res.headers.get('X-Argus-DB') === 'waking';
     if (!waking || isPaidRoute(path, method) || Date.now() - startedAt > DB_WAKE_GIVE_UP_MS) break;

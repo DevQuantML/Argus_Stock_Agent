@@ -541,6 +541,12 @@ export function renderTabs(tabs, active, onPick, onClose) {
     x.onclick = (e) => { e.stopPropagation(); onClose && onClose(t.sym); };
     node.appendChild(x);
     node.onclick = () => onPick && onPick(t.sym);
+    node.setAttribute('aria-keyshortcuts', 'Delete');       // the cross needs a mouse
+    node.onkeydown = (e) => {
+      if (e.key !== 'Delete') return;
+      onClose && onClose(t.sym);
+      if (!node.isConnected) (host.lastElementChild || $('cmd')).focus();
+    };
     host.appendChild(node);
   }
 }
@@ -1213,14 +1219,36 @@ function modal(innerHTML, { wide = true } = {}) {
   ov.appendChild(box);
   document.body.appendChild(ov);
 
-  const close = () => { document.removeEventListener('keydown', onKey, true); ov.remove(); };
+  // Left on the button behind the dialog, Enter would open a second one.
+  const before = document.activeElement;
+  box.tabIndex = -1;
+  box.focus();
+
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    ov.remove();
+    // On a touch screen this would open the on-screen keyboard over the result.
+    if (before && before.isConnected && !matchMedia('(pointer:coarse)').matches) before.focus();
+  };
   /* Escape and a click outside answer CANCEL where there is one. Closing alone
      would leave the caller waiting for an answer, and the page busy. */
   const dismiss = () => {
     const no = box.querySelector('[data-cancel]');
     if (no) no.click(); else close();
   };
+  const keepTabInside = (e) => {
+    const can = [...box.querySelectorAll('a[href],button,input,select,textarea')]
+      .filter(n => !n.disabled && n.offsetParent);
+    const at = can.indexOf(document.activeElement);
+    const next = e.shiftKey ? (at <= 0 ? can.length - 1 : null)
+                            : (at === can.length - 1 ? 0 : null);
+    if (next === null) return;
+    e.preventDefault();
+    can[next]?.focus();
+  };
   const onKey = (e) => {
+    if (ov !== [...document.querySelectorAll('.ov')].pop()) return;    // another is on top
+    if (e.key === 'Tab') keepTabInside(e);
     if (e.key !== 'Escape') return;
     e.stopPropagation();                 // must not also close the inspector
     dismiss();
@@ -1231,7 +1259,7 @@ function modal(innerHTML, { wide = true } = {}) {
   return { ov, box, close };
 }
 
-/* A paid dialog starts the keyboard on CANCEL, so typing on cannot spend. */
+/* Where a yes spends or deletes, the keyboard starts on CANCEL. */
 function focusCancel(box) {
   const no = box.querySelector('[data-cancel]');
   // :focus-visible ignores a focus set by script after a mouse click, so draw the ring here.
@@ -1310,7 +1338,16 @@ export function showCostModal(sym, provider,
 
     // The dollar column is the owner's concern. Showing "$0.21" to a guest who
     // is not paying reads as a charge about to be made to them.
-    const guestStrip = isGuest ? `
+    const stages = guest?.modules_total ?? MODULES.length;
+    const left = stages - (guest?.modules_used ?? 0);
+    const begun = isGuest && left < stages;
+    const guestStrip = begun ? `
+      <div class="gk-note">
+        <span class="gk-c">GUEST KEY</span>
+        <span class="gk-t">Your deep dive on <b>${escapeHtml(sym)}</b> has <b>${left} of ${stages}</b>
+        stages left. This runs them, at no charge to you. A stage that has already run is not
+        run again.</span>
+      </div>` : isGuest ? `
       <div class="gk-note">
         <span class="gk-c">GUEST KEY</span>
         <span class="gk-t">This runs your <b>single included deep dive</b> — the full
@@ -1339,7 +1376,7 @@ export function showCostModal(sym, provider,
     // change (#cf-total below). Groq's is a fixed $0.00 with nothing to
     // recalculate; Gemini has no fixed figure at all, per costLabel() above.
     const totalRow = isGuest
-      ? `<div class="cf-tot"><span class="l">YOUR ALLOWANCE</span><span class="v">1 of 1 deep dive</span></div>`
+      ? `<div class="cf-tot"><span class="l">YOUR ALLOWANCE</span><span class="v">${begun ? `${left} of ${stages} stages left` : '1 of 1 deep dive'}</span></div>`
       : provider === 'groq'
       ? `<div class="cf-tot"><span class="l">ESTIMATED TOTAL</span><span class="v">$0.00 · FREE</span></div>`
       : provider === 'gemini'
@@ -1362,7 +1399,7 @@ export function showCostModal(sym, provider,
       </div>
       <div class="mdl-f">
         <button class="btn-g" data-cancel type="button" style="padding:7px 14px">CANCEL</button>
-        <button class="btn" data-run type="button">${isGuest ? 'USE MY DEEP DIVE ▸' : 'RUN RESEARCH ▸'}</button>
+        <button class="btn" data-run type="button">${begun ? 'FINISH MY DEEP DIVE ▸' : isGuest ? 'USE MY DEEP DIVE ▸' : 'RUN RESEARCH ▸'}</button>
       </div>`);
 
     const totalEl = box.querySelector('#cf-total');
@@ -1556,9 +1593,13 @@ export function confirmAction(title, detail, confirmLabel = 'CONFIRM') {
     box.querySelector('[data-cancel]').onclick = () => done(false);
     box.querySelector('[data-close]').onclick  = () => done(false);
     box.querySelector('[data-ok]').onclick     = () => done(true);
-    box.querySelector('[data-ok]').focus();
+    focusCancel(box);
   });
 }
+
+export const confirmDelete = (sym) => confirmAction('DELETE HOLDING',
+  `This deletes your ${sym} position: shares, cost, buy date, stop, trim and note. `
+  + 'It cannot be undone.', 'DELETE');
 
 export function showDataModal(health, info) {
   const c = (health && health.checks) || {};

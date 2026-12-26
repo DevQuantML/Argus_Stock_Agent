@@ -564,8 +564,7 @@ async function loadFree(tab, { withPipeline = true } = {}) {
   if (s.error || s.price === null || s.price === undefined) {
     if (withPipeline) for (const s of ['fundamentals', 'quant', 'brent']) ui.pipeline.set(s, 'failed');
     ui.setStatus('NO DATA', 'err');
-    ui.toast(s.note || s.error ||
-      `No market data for ${sym}. Indian listings need .NS (NSE) or .BO (BSE).`, 'error');
+    ui.toast(s.note || s.error || views.noPrice(sym), 'error', 9000);
     return false;
   }
 
@@ -694,6 +693,10 @@ function aiLockedNote(spent, spentHr) {
 
 /* Mark every stage after the one that failed, so a halted run reads as halted
    rather than as four stages that mysteriously never started. */
+/* What each stage has returned, per ticker. A guest who stops and starts again is
+   not given a stage twice, and the verdict needs its text. In memory only. */
+const kept = {};
+
 function markRemainingLocked(failedKey, why) {
   if (state.run) state.run.labelled = true;   // so "skipped" does not paint over `why`
   let seen = false;
@@ -835,6 +838,14 @@ async function research(rawSym, { paid = true, question } = {}) {
        for a partial result and leaves the guest with nothing to show. Refuse
        to start rather than fail three stages in; the server re-checks anyway. */
     if (tier() === 'guest') {
+      const only = api.auth.guest?.dive_ticker;
+      if (only && only !== sym) {
+        ui.setStatus('QUANT ONLY', 'ok');
+        ui.toast(`Your guest key's deep dive is on ${only}. Quant, chart and news are free for any ticker.`,
+                 'warn', 8000);
+        for (const [k] of [...AI_MODULES, ['synthesis']]) ui.pipeline.set(k, 'locked', `${only} only`);
+        return;
+      }
       const hrs = api.auth.hoursLeft();
       if (hrs !== null && hrs < 0.75) {
         ui.setStatus('QUANT ONLY', 'ok');
@@ -866,6 +877,10 @@ async function research(rawSym, { paid = true, question } = {}) {
     $('btn-stop').classList.remove('hidden');
 
     const texts = {};
+    const show = (label, text) => {
+      o.appendChild(Object.assign(document.createElement('div'), { className: 'r-head', textContent: label }));
+      return typeBlock(o, text);
+    };
     for (const [key, label] of AI_MODULES) {
       if (!sel[key]) continue;
       if (state.run.cancelled) { if (!state.run.labelled) ui.pipeline.set(key, 'skipped'); continue; }
@@ -878,13 +893,9 @@ async function research(rawSym, { paid = true, question } = {}) {
           signal: controller.signal,
         });
         texts[key] = data.output || '';
+        (kept[sym] ??= {})[key] = texts[key];
         ui.pipeline.done(key, performance.now() - t);
-
-        const head = document.createElement('div');
-        head.className = 'r-head';
-        head.textContent = `${label}${data.provider === 'groq' ? '  ·  GROQ · NO LIVE WEB' : ''}`;
-        o.appendChild(head);
-        await typeBlock(o, data.output || '');
+        await show(`${label}${data.provider === 'groq' ? '  ·  GROQ · NO LIVE WEB' : ''}`, texts[key]);
       } catch (err) {
         /* Most kinds below are TERMINAL for the whole run, not per-stage
            hiccups, and each sets state.run.cancelled. Without that the loop
@@ -898,8 +909,10 @@ async function research(rawSym, { paid = true, question } = {}) {
            rest are still theirs, so skip this one and carry on — halting here
            is what stranded the remaining stages. */
         else if (err.kind === 'stage') {
-          ui.pipeline.set(key, 'skipped', 'already run');
+          const earlier = kept[sym]?.[key];
+          ui.pipeline.set(key, earlier ? 'done' : 'skipped', 'already run');
           refreshTier();
+          if (earlier) { texts[key] = earlier; await show(`${label}  ·  FROM YOUR EARLIER RUN`, earlier); }
         }
         /* The provider itself is down. Every remaining stage would call the
            same one, so stop — and say so plainly rather than blaming the
@@ -1458,7 +1471,11 @@ function brentDetail() {
 
 /* ── Inspector ───────────────────────────────────────────────────────── */
 
+let inspected = null;
 async function inspect(sym) {
+  const mine = inspected = {};
+  // Closed, or showing another ticker, by the time the answer is here.
+  const stale = () => mine !== inspected || !$('insp').classList.contains('open');
   ui.openInspector(sym, { }, null);
   try {
     // api.getQuant() calls the anonymous-safe /api/demo/{ticker} — the exact
@@ -1475,6 +1492,7 @@ async function inspect(sym) {
     // for a watchlist entry. Anonymous/guest-without-that-ticker callers get
     // neither merged in, so they see exactly the same public view as before.
     const d = await api.getQuant(sym);
+    if (stale()) return;
     const stock = { ...(d.stock || {}) };
     const pf = state.portfolio.find(p => p.ticker === sym);
     if (pf?.my_position) {
@@ -1485,6 +1503,7 @@ async function inspect(sym) {
     }
     ui.openInspector(sym, stock, d.quant || {});
   } catch (err) {
+    if (stale()) return;
     ui.toast(err.message, 'error');
     ui.closeInspector();
   }
@@ -1558,8 +1577,10 @@ async function runCommand(raw) {
       if (refuseBookEdit('add to')) return;
       if (state.rows.some(r => r.sym === arg)) { ui.toast(`${arg} is already tracked.`, 'info'); return; }
       try {
+        if (!await views.hasPrice(arg)) return;
         await api.addWatch(arg);
         await refreshBook();
+        redrawView();
         ui.flashRow(arg);
         ui.toast(`${arg} added to the watchlist.`, 'success');
       } catch (err) { ui.toast(err.message, 'error'); }
@@ -1569,12 +1590,19 @@ async function runCommand(raw) {
       if (!arg) { ui.toast('Usage: rm <SYM>', 'warn'); return; }
       if (refuseBookEdit('remove from')) return;
       try {
-        // Try the watchlist first, then holdings — both are editable now.
-        const w = await api.delWatch(arg).catch(() => ({ ok: false }));
-        const ok = w.ok || (await api.delPosition(arg).catch(() => ({ ok: false }))).ok;
-        if (!ok) { ui.toast(`${arg} is not tracked.`, 'warn'); return; }
+        // The watchlist first. A holding is typed-in data, so ask before deleting it.
+        const held = arg in (await api.getPositions()).positions;
+        const watched = (await api.delWatch(arg)).ok;
+        if (!watched && !held) { ui.toast(`${arg} is not tracked.`, 'warn'); return; }
+        if (!watched) {
+          if (!await ui.confirmDelete(arg)) return;
+          await api.delPosition(arg);
+        }
         await refreshBook();
-        ui.toast(`${arg} removed.`, 'success');
+        redrawView();
+        ui.toast(!watched ? `${arg} deleted from your holdings.`
+          : held ? `${arg} is off the watchlist. You still hold it. To delete the holding, type rm ${arg} again.`
+          : `${arg} removed from the watchlist.`, 'success', 6000);
       } catch (err) { ui.toast(err.message, 'error'); }
       return;
     }
@@ -1711,6 +1739,11 @@ function setViewChrome(name) {
   if (label) label.textContent = VIEW_LABEL[name] || 'ARGUS://RESEARCH';
 }
 
+/* After a typed change to the book, so an open PORTFOLIO or PROFILE is not out of date. */
+function redrawView() {
+  if (state.view !== 'research') showView(state.view);
+}
+
 async function showView(name) {
   setViewChrome(name);
   ui.closeInspector();
@@ -1790,8 +1823,7 @@ async function refreshBook() {
     state.totals = portfolio.totals || null;
     pricesFetched = false;
     buildRows();
-    ui.renderTape(state.rows.filter(r => r.last !== null)
-      .map(r => ({ sym: r.sym, price: r.last, chg: r.chg, currency: r.currency })));
+    ui.renderTape(tapeItems());
     ui.renderGeo(state.info?.geo_transmission, Object.keys(state.info?.watchlist || {}).concat(
       (state.portfolio || []).map(p => p.ticker)), (t) => runCommand(`research ${t}`));
   } catch (err) { ui.toast(`Refresh failed: ${err.message}`, 'warn'); }
@@ -2153,8 +2185,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (!api.auth.has()) {
     let chose = null;
     try { chose = sessionStorage.getItem('argus.visitor'); } catch { /* fine */ }
-    if (chose && !signin) { await enter(); return; }
-    landing('landing', signin);
+    // The check itself failed, so this may well be somebody who is signed in.
+    const note = signin || (api.auth.stale ? views.SIGNIN_NOTES.unchecked : '');
+    if (chose && !note) { await enter(); return; }
+    landing('landing', note);
     return;
   }
   if (signin) ui.toast(signin, 'warn', 9000);
