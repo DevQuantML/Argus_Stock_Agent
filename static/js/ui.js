@@ -1846,7 +1846,7 @@ export function showModelCourtKeys(sym, tier, configured) {
   // api_model_court falls back to the server's keys for these two only.
   const fallback = tier === 'owner' || tier === 'hr';
   const whoPays = tier === 'owner'
-    ? 'A provider saved in ◈ CONFIG runs on that key; otherwise the key you paste here pays.'
+    ? 'A provider key already set up on this server is used; otherwise the key you paste here pays.'
     : tier === 'hr'
     ? "A provider the owner has set up runs on the owner's key, at no charge to you; otherwise "
       + 'the key you paste here pays. Either way this counts as one of your research runs.'

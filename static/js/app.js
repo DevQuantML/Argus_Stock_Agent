@@ -847,9 +847,6 @@ async function research(rawSym, { paid = true, question } = {}) {
        no ticker-binding to check — those all belong to the guest-budget
        system this caller was never part of. */
     if (hasSelfKey) {
-      // A customer's run needs no session on the server, so ask first whether
-      // theirs has ended. Then nobody else at this screen can spend their key.
-      if (api.auth.has() && !await api.auth.refresh()) return;
       await runSelfKeyResearch(sym, question, o);
       cacheTab(sym);
       return;
@@ -1056,6 +1053,7 @@ async function runSelfKeyResearch(sym, question, o) {
   // THIS visitor's chosen provider, deliberately not state.provider (the
   // OPERATOR's configured one) — the modal's Groq/Perplexity note must
   // describe the key actually paying for the run.
+  const signedIn = api.auth.has();
   const sel = await ui.showCostModal(sym, provider, { tier: 'owner', ownKey: true });
   if (!sel) {
     for (const [k] of AI_MODULES) ui.pipeline.set(k, 'skipped');
@@ -1066,6 +1064,11 @@ async function runSelfKeyResearch(sym, question, o) {
   }
   for (const [k] of AI_MODULES) if (!sel[k]) ui.pipeline.set(k, 'skipped');
   if (!sel.synthesis) ui.pipeline.set('synthesis', 'skipped');
+
+  // A customer's run needs no session on the server, so before spending their
+  // key, ask whether theirs ended while the dialog was open.
+  if (signedIn && !await api.auth.refresh()) return;
+  if (endingSession) return;
 
   const controller = new AbortController();
   state.run = { controller, cancelled: false };
@@ -1994,6 +1997,11 @@ window.addEventListener('argus:expired', async () => {
   if (endingSession) return;
   endingSession = true;
   state.selfKey = null;
+  // A run holds the key it started with, so stop it before waiting on anything.
+  if (state.run) {
+    state.run.cancelled = true;
+    state.run.controller.abort();
+  }
   await api.auth.signOut();               // clears the dead cookie, so this cannot repeat
   location.replace('/?signin=expired');
 });
