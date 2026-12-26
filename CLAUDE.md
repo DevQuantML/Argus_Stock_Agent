@@ -61,9 +61,9 @@ tools/gemini_native.py        Gemini's native endpoint wearing the OpenAI client
                                (grounding is impossible via the compat endpoint)
 tools/quant.py                DCF, ROIC, FCF yield, PEG, Sharpe, Beta (pure Python)
 tools/fundamentals.py         annual statements with provenance (imported by quant.py)
-tools/fx.py                   currency conversion for foreign-listed names (ADRs)
+tools/fx.py                   currency conversion: foreign-listed names (ADRs), portfolio totals
 tools/stock_data.py           yfinance prices + live-book context
-tools/oil_price.py            Brent futures → macro gate signal
+tools/oil_price.py            Brent futures → macro gate signal; one lookup per 5 minutes
 tools/validator.py            validate_ticker, guard_tool_output, sanitize_question
 tools/xirr.py                 money-weighted return for the portfolio analytics route
 tools/notify.py               best-effort Telegram push (access-request alerts)
@@ -98,7 +98,7 @@ beta. Promoting it to full parity is a later, separate decision.
 
 **Groq has no live web search; Perplexity and Gemini both do.** Any prompt
 that depends on real-world freshness must declare that degradation in its own
-output when `provider in _NO_LIVE_SEARCH` — see `_policy_prompt()`. That tuple
+output when `provider in _NO_LIVE_SEARCH` — see `_offline_notice()`. That tuple
 (`("groq",)`) is the single gate; it replaced a `provider == "groq"` check
 repeated per prompt. **If Gemini is ever moved back to the compat endpoint it
 must be added to that tuple**, or the prompts will claim a freshness the run
@@ -122,7 +122,7 @@ don't read.**
 
 `GeminiNativeClient` duck-types only the slice of `openai.OpenAI` that
 `_call()` touches — `.chat.completions.create(…)` →
-`.choices[0].message.content` — so `_get_provider()` swaps it in and **no call
+`.choices[0].message.content` and `.finish_reason` — so `_get_provider()` swaps it in and **no call
 site changes**. Alternatives to that adapter were worse: branching `_call()`
 on provider name puts a vendor `if` in the one function every research call
 funnels through, and `google-genai` would be a new dependency for what is a
@@ -137,11 +137,11 @@ that attribute out of provider messages before logging them.
 
 | Key | Lives in | Purpose |
 |---|---|---|
-| `AGENT_SECRET` | `.env` **and** the browser Settings drawer | A password you choose — or the server generates one for you on first run and prints it once to the console. Gates `/api/research/*` so nobody else spends your credits. |
+| `AGENT_SECRET` | `.env` **and** the browser Settings drawer | A password you choose — or the server generates one for you on first run and prints it once to the console. Gates `/api/research/*` so nobody else spends your credits. Changing it signs out every owner, guest and preview session (session rows are stored under an HMAC keyed with it); customers who sign in with Google are unaffected. |
 | `PERPLEXITY_API_KEY` | `.env`, settable from the browser's **◈ CONFIG** (owner-only, write-only) | Provider credential. `POST /api/settings/provider-key` lets an already-unlocked owner set or clear it live, no restart — the value is never sent back to any browser once saved, matching `AGENT_SECRET`'s own write-only pattern. |
 | `GROQ_API_KEY` | Same as above | Fallback provider credential. Same route, same write-only guarantee. |
 | a **guest key** (`gk_…`) | issued by the owner, stored **hashed** in `guest_keys` | A 24-hour credential handed to one other person. Redeemed at `POST /api/session` like `AGENT_SECRET`, but yields a `tier='guest'` session: read-only on the book, and worth exactly **one** 5-stage research dive on **one** ticker. The raw key exists only in the approve response — the database holds SHA-256 and a 6-char display prefix. |
-| the **HR preview key** (`hr_…`) | **derived** from `AGENT_SECRET`, never stored on its own | An `hmac(AGENT_SECRET, "argus-hr-access-v1")` string — see `tools/hr_key.py` — read off with `python main.py hrkey` or `GET /api/admin/hr-key`, never generated ahead of time. Redeemed the same way as a guest key, and stored the same way (a lazily-created `guest_keys` row, `role='hr'`), but the entitlement is different: owner-level **read** on everything, no write anywhere, and **5 research runs** (not stages) spendable across any ticker in either mode. Rotating `AGENT_SECRET` changes the derived string, which instantly makes the old key unredeemable and mints a different one with a fresh 5 — that rotation is the revoke lever; there is no separate "delete this key" action for it, only `POST /api/admin/hr-key/reset`, which restores 5 runs on the *current* derived key without changing which string that is. |
+| the **HR preview key** (`hr_…`) | **derived** from `AGENT_SECRET`, never stored on its own | An `hmac(AGENT_SECRET, "argus-hr-access-v1")` string — see `tools/hr_key.py` — read off with `python main.py hrkey` or `GET /api/admin/hr-key`, never generated ahead of time. Redeemed the same way as a guest key, and stored the same way (a lazily-created `guest_keys` row, `role='hr'`), but the entitlement is different: owner-level **read** on everything, no write anywhere, and **5 research runs** (not stages) spendable across any ticker in either mode. Rotating `AGENT_SECRET` changes the derived string, which instantly makes the old key unredeemable and mints a different one with a fresh 5 — that rotation is the revoke lever; there is no separate "delete this key" action for it, only `POST /api/admin/hr-key/reset`, which restores 5 runs on the *current* derived key without changing which string that is, and makes a revoked one usable again. |
 
 ## Cost
 
@@ -434,41 +434,32 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   enough for the one-shot BYOK route, would not be seen by `run_model_court`,
   since it calls those names as its own module's globals, not through
   whatever `api.py` imported.
-- **`run_perplexity_research()`'s return dict does NOT carry a top-level
-  `error` key for the single most common real-world failure — a bad or
-  expired provider key.** It only gains one for a *structural* failure
-  (bad ticker, no provider configured). A runtime failure inside `_call()`
-  (auth/ratelimit/timeout) instead produces a normal-shaped, "successful"
-  dict where `report` holds a friendly string
-  ("Research generation failed — check your ... key and try again.") — fine
-  for this function's original two callers (the legacy one-shot route, the
-  BYOK one-shot route), which just display `report` as-is and never needed
-  to tell the two failure kinds apart programmatically. **This shipped as a
+- **`run_perplexity_research()` carries a top-level `error` key for every
+  failure, a bad or expired provider key included — and it did not always.**
+  A runtime failure inside `_call()` (auth/ratelimit/timeout) used to produce
+  a normal-shaped, "successful" dict where only `report` told the story, in a
+  friendly string ("Research generation failed — check your ... key and try
+  again."). That string is still there, beside `error`. **This shipped as a
   real, live bug in Model Court**, found only by live-testing with a
   deliberately bad key rather than trusting unit-test stubs (the original
   stubs modelled failure as `{"error": ...}`, a shape the real function
-  never actually produces for this case — passing tests that gave false
+  did not produce for this case then — passing tests that gave false
   confidence). The bug's effect: `run_model_court`'s `pplx_ok`/`gemini_ok`
   read `True` on a bad key, so the "one side failed, skip comparison"
   degradation never fired, AND a third paid comparison call fired anyway,
   comparing two "generation failed" strings to each other — real money spent
-  on a call that could never produce anything useful. **The fix**:
-  `run_perplexity_research()` gained an optional `status: dict | None`
-  parameter, mirroring `_call()`'s own `status` pattern exactly — populated
-  with `{"failed": True, "reason": ...}` on any of the three failure paths,
-  `reason` passed through from `_call()`'s own vocabulary
-  (`auth`/`ratelimit`/`timeout`/`no_provider`/`empty`/`error`) rather than
-  re-described. Every existing caller passes nothing and is 100% unaffected
-  — the return shape for `report`/the top-level dict is byte-for-byte
-  unchanged for them. `run_model_court` is the first and only caller that
-  passes `status`, folding a failure into the result dict's `error` key
-  itself (translated through `_PROVIDER_REASON_TEXT` into a short human
-  phrase — "the key was rejected", not the bare word "auth" — since unlike
+  on a call that could never produce anything useful. **The rule now**: when
+  the report call fails, `run_perplexity_research()` stops there, makes no
+  bull or bear call, and returns `error`, `reason` (`_call()`'s own
+  vocabulary) and `cost_incurred`. `error` is translated through
+  `_PROVIDER_REASON_TEXT` into a short human phrase — "the key was rejected",
+  not the bare word "auth" — since unlike
   `run_research_module`/`run_synthesis`, which deliberately generalise every
   reason because a guest must never be told to fix the *owner's* `.env`,
   Model Court's failure is about the *caller's own* key, so naming it is the
-  actionable, correct thing to do here specifically) so downstream code
-  never needs to know a second `status` argument exists.
+  actionable, correct thing to do here specifically. The exception is a preview
+  key running on the server's keys: it gets the general text and no `reason`
+  (`not_callers`). A result with a top-level `error` is never saved to history.
   **A second, related bug this fix immediately surfaced**: `api.js`'s
   `runModelCourt()` wrapped its response in `throwIfErrorField()` — a helper
   built for routes where a 200-with-`error` means the whole call was
@@ -613,11 +604,13 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   clear `store.bootstrap()` error, which is the right failure mode. Root's
   involvement ends at that one line; the process that actually handles
   network traffic still never runs as root.
-- **An unknown ticker returns HTTP 200 with all-null fields.** yfinance does
-  not error on a bogus symbol, so a null `price` is the only reliable
-  "no such ticker" signal.
+- **An unknown ticker returns HTTP 200 with all-null fields on the free
+  routes.** yfinance does not error on a bogus symbol, so a null `price` is the
+  only reliable "no such ticker" signal.
 - **`/health` always returns 200**, never 500 — cloud platforms treat a 500
-  health check as a dead instance. Status lives in the body.
+  health check as a dead instance. Status lives in the body. It has no rate
+  limit, so `get_brent_price()` asks Yahoo once for everybody: a price is kept
+  300 s, a failed lookup 30 s, and callers arriving meanwhile wait for it.
 - Quant metrics are conditionally present. Every one of them — computed or
   not — has an entry in `quant["metric_status"]`. A metric that did not
   compute carries a `nature`, a `reason` and a `resolves`, and the frontend
@@ -635,7 +628,15 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   NVO/DKK — five of twelve large caps probed). `tools/fx.py` pulls the cross
   from the same yfinance feed and FCF yield and DCF are computed on the
   trading-currency figures. ROIC stays in the reporting currency because both
-  its inputs come off the same statements — do not convert it.
+  its inputs come off the same statements — do not convert it. Portfolio totals
+  are in the main currency every holding shares, else in dollars at today's rate
+  (`fx.one_currency()`); a holding that cannot be converted is in no sum and is
+  named in `totals.left_out`, while its row keeps its own figures.
+- **Every amount in a prompt names its own currency**, through `_money()`: `$`
+  for US dollars only, the code for others, nothing when unknown. Per-share
+  figures and the holding's cost, stop and trim are in the quote's currency
+  (`GBp` included), the rest follow `quant["currencies"]`, Brent is dollars.
+  Codes pass `fx.currency_code()` on the way in from Yahoo.
 - **Banks and insurance carriers decline the cash-flow metrics, and not
   because the feed is short.** Two different tells, both gated on
   `info["sector"] == "Financial Services"` — the sector alone would be far too
@@ -720,13 +721,13 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   synthesis body, and the `question` query parameter. All go through
   `sanitize_prompt_text()` and arrive inside `<<<UNTRUSTED:…>>>` markers the
   text cannot forge. Inside that function, fence stripping runs *before* the
-  HTML strip: `_HTML_TAG_RE` is `<[^>]+>` and will eat a `<<<END:X>` prefix,
-  which destroys the evidence and makes the real guard a no-op.
+  HTML strip: `_HTML_TAG_RE` is `<[A-Za-z/!][^<>]*>` and will eat the `<END:X>`
+  inside a marker, which destroys the evidence and makes the real guard a no-op.
   `scripts/verify_hardening.py` asserts it.
 
   **That ordering is why `question` is fenced with ONE call, not
   `sanitize_prompt_text(sanitize_question(q))`.** Chaining them puts the HTML
-  strip first, so a forged `<<<END:QUESTION>>>` is eaten down to a bare `>>`
+  strip first, so a forged `<<<END:QUESTION>>>` is eaten down to a bare `<<>>`
   before the fence-stripper ever sees it. The forged fence is broken either
   way — but chained it is broken by accident of a regex's shape, and editing
   that regex silently removes the protection. `sanitize_prompt_text` takes the
@@ -745,7 +746,7 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   `POST /api/portfolio/outlook` — ~$0.06 a call with no budget concept at all.
   **Never reintroduce a bare-boolean credential check.** `require_owner` guards
   three kinds of route — the five book-mutating ones, the two unbudgeted paid
-  ones, and the whole `/api/admin/*` surface (seven routes) — and answers a
+  ones, and the whole `/api/admin/*` surface — and answers a
   guest with **403, not 401** — a 401 sends the frontend to the unlock screen and
   asks a guest for an owner secret they were never given.
 - **The guest budget is per-module, and the PRIMARY KEY is the lock.** A dive is
@@ -843,9 +844,10 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   Model Court silently 400s for the HR caller on a fresh instance.
 - **Refund only what provably cost nothing.** `_refund_if_free()` keys off a
   structured `cost_incurred: False` set by the layer that made — or did not make
-  — the network call, never off the wording of an error string. Three cases
-  qualify: no provider configured, a 401, and a 429; all are rejected before any
-  work is billed.
+  — the network call, never off the wording of an error string. These
+  qualify: no price for the ticker and no provider configured (nobody is asked),
+  and a refusal by the provider (401, 429, out of credit, unknown model,
+  malformed request); all end before any work is billed.
   Any other failure keeps the stage: a mid-flight timeout may already have been
   billed, and refunding it would be unlimited retries of a paid operation. A
   refund never unbinds `dive_ticker`, so "one dive, one ticker" stays a rule with
@@ -1155,8 +1157,14 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   Its colours and wording follow Google's branding rules, so it does not take the
   accent colour.
 - **A customer's AI key lives in `state.selfKey`**, in memory only, the same rule
-  as an anonymous visitor's. Signing out or deleting the account reloads the
-  page, so nothing of theirs stays on screen.
+  as an anonymous visitor's. For every tier, a confirmed sign-out, an ended
+  session or deleting the account reloads the page, so nothing stays on screen.
+  The one exception is the sign-out after the last preview run: `forgetBook()`
+  takes the book off the page and leaves that run's result to be read.
+- **A session can end without saying so.** A browser drops a cookie once its time
+  is up, so while the page believes it is signed in, `api.js` treats any 401, or
+  `authenticated: false` from `GET /api/session`, as the end. The answers to
+  signing in and out are not counted.
 - **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
   or sending anything new about them means changing it in the same commit.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket
@@ -1200,8 +1208,8 @@ below is inert otherwise, and `store.py` (SQLite) is untouched.
 - **A request that needs the sleeping database** raises `DatabaseUnavailable`
   *after* `_lock` is released (the wake is an HTTP call), and `api.py` answers
   `503` + `Retry-After` + `X-Argus-DB: waking`. `static/js/api.js` retries on
-  that header — **except paid research routes**, which are never replayed
-  (a replay is a second charge).
+  that header — **except paid calls** (research, Model Court, the outlook
+  POST), which are never replayed (a replay is a second charge).
 - **Every broad `except Exception` around a store call in `api.py` must
   re-raise `DatabaseUnavailable` first**, or the browser sees a generic 500
   instead of a retryable 503. The three "save research history" handlers are

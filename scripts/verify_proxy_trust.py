@@ -164,6 +164,37 @@ def run():
     check("with no proxy declared, the socket alone counts and the header is ignored",
           api._auth_failures_exceeded(caller("198.51.100.9")), True)
 
+    # ── what counts as one visitor ────────────────────────────────────────
+    # One home or phone is given a whole IPv6 /64, so it gets one count. Each
+    # address is read both as a socket peer and as a proxy-written entry.
+    def seen(address):
+        os.environ["TRUST_PROXY"] = "0"
+        socket = api._socket_ip(FakeRequest(peer=address))
+        direct = api._client_ip(FakeRequest(peer=address))
+        os.environ["TRUST_PROXY"] = "1"
+        forwarded = api._client_ip(FakeRequest({"X-Forwarded-For": address}))
+        return socket, direct, forwarded
+
+    def all_three(value):
+        return (value, value, value)
+
+    check("an IPv6 address is counted as its /64 network",
+          seen("2001:db8:1:2:3::9"), all_three("2001:db8:1:2::/64"))
+    check("two addresses in one /64 are one visitor",
+          seen("2001:db8:1:2:3::9"), seen("2001:db8:1:2:ffff::1"))
+    check("two different /64s are two visitors",
+          seen("2001:db8:1:2::1") != seen("2001:db8:1:3::1"), True)
+    check("an IPv4 address written as IPv6 is that IPv4 visitor",
+          seen("::ffff:1.2.3.4"), all_three("1.2.3.4"))
+    check("an IPv4 address is unchanged", seen("1.2.3.4"), all_three("1.2.3.4"))
+    for odd, want in (("fe80::1%eth0", "fe80::/64"), ("testclient", "testclient"),
+                      ("unknown", "unknown"), ("junk/64", "junk/64")):
+        try:
+            got = seen(odd)
+        except Exception as exc:  # noqa: BLE001 — a raise is the failure
+            got = type(exc).__name__
+        check(f"{odd!r} does not raise and keeps its own count", got, all_three(want))
+
 run()
 
 for n, got, want in PASS:

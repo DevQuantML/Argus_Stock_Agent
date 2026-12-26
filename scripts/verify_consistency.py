@@ -148,6 +148,15 @@ def main():
     check("...and syncTier() is gone with it",
           "syncTier" in app_code, False)
 
+    # ── 5. A missing price is known by its wording ────────────────────────
+    # A staged run labels what is left "not run" rather than "provider down",
+    # and the server's sentence is all the page has to go on.
+    api_js = (ROOT / "static" / "js" / "api.js").read_text(encoding="utf-8")
+    phrase = re.search(r"isNoPrice = \(err\) => /(.+?)/\.test", api_js)
+    from tools.perplexity_research import _PROVIDER_REASON_TEXT
+    check("the page's missing-price phrase is in the server's text",
+          bool(phrase) and phrase.group(1) in _PROVIDER_REASON_TEXT["no_price"], True)
+
     check(f"every ?v= asset version in static/ agrees (found: {sorted(versions) or 'none'})",
           len(versions), 1)
     if len(versions) > 1:

@@ -632,7 +632,7 @@ def main():
           "<<<END:MODULE_REPORT>>>" in hostile, True)
     src = (ROOT / "api.py").read_text(encoding="utf-8")
     check("api_research_synthesis fences the body before run_synthesis",
-          "sanitize_prompt_text(v, label=f\"MODULE_{k.upper()}\")" in src, True)
+          "sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f\"MODULE_{k.upper()}\")" in src, True)
 
     # ── Public metadata ────────────────────────────────────────────────────
     section("/api/meta serves the framework but never the book")
@@ -1063,7 +1063,7 @@ def main():
     api._rate_limit_store.clear()  # a clean budget for this section's own calls
 
     saved_synthesis = api.run_synthesis
-    api.run_synthesis = lambda ticker, modules: {
+    api.run_synthesis = lambda ticker, modules, **_kw: {
         "ticker": ticker, "mode": "synthesis", "synthesis": "BUY TRANCHE — stub",
         "bull_case": "b", "bear_case": "b2",
     }
@@ -1093,7 +1093,7 @@ def main():
     # needs its own proof rather than assuming the synthesis route's coverage
     # generalises.
     saved_mc = api.run_model_court
-    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both": {
+    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both", **_kw: {
         "ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
         "perplexity": {"report": "p"}, "gemini": {"report": "g"},
         "analysis": "stub analysis", "analysis_note": None,
@@ -1233,7 +1233,7 @@ def main():
     saved_mc = api.run_model_court
     mc_calls = []
 
-    def fake_mc(ticker, question, pk, gk, provider_mode="both"):
+    def fake_mc(ticker, question, pk, gk, provider_mode="both", **_kw):
         mc_calls.append(ticker)
         return {"ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
                 "perplexity": {"report": "p"}, "gemini": {"report": "g"},
@@ -1347,6 +1347,250 @@ def main():
         api._auth_fail_store.clear()
     finally:
         os.environ["AGENT_SECRET"] = old_secret
+
+    section("a changed AGENT_SECRET signs its sessions out")
+    api._rate_limit_store.clear()
+    old_secret = os.environ["AGENT_SECRET"]
+    new_secret = "another-harness-secret"
+    so, sg, sh = (TestClient(api.app) for _ in range(3))
+
+    def signed_in(c):
+        return c.get("/api/session").json()["authenticated"]
+
+    _, shared_key, _ = store.create_guest_key("secret-change")
+    so.post("/api/session", json={"key": old_secret})
+    sg.post("/api/session", json={"key": shared_key})
+    sh.post("/api/session", json={"key": derive_hr_key(old_secret)})
+    shared_id = store.guest_key_for(shared_key)["id"]
+    store.consume_guest_unit(shared_id, "NVDA", "report")
+    check("CONTROL: owner, guest and preview are all signed in",
+          [signed_in(so), signed_in(sg), signed_in(sh)], [True, True, True])
+    try:
+        os.environ["AGENT_SECRET"] = new_secret
+        check("the owner's cookie is refused", so.get("/api/portfolio").status_code, 401)
+        check("...the guest's too", sg.get("/api/positions").status_code, 401)
+        check("...and the preview's", sh.get("/api/positions").status_code, 401)
+        r = sg.post("/api/session", json={"key": shared_key})
+        check("the same guest key signs in again", (r.status_code, r.json().get("tier")), (200, "guest"))
+        g = sg.get("/api/session").json().get("guest") or {}
+        check("...and the new session has the same stages used",
+              (g.get("modules_used"), g.get("dive_ticker")), (1, "NVDA"))
+    finally:
+        os.environ["AGENT_SECRET"] = old_secret
+    check("with the old secret back the same cookie works",
+          so.get("/api/portfolio").status_code, 200)
+
+    other = TestClient(api.app)
+    other.post("/api/session", json={"key": old_secret})
+    mine = so.cookies.get(api.SESSION_COOKIE)
+    check("revoking other owner sessions removes them",
+          store.revoke_other_owner_sessions(mine) >= 1, True)
+    check("...the other is out, the caller stays",
+          [signed_in(other), signed_in(so)], [False, True])
+    so.delete("/api/session")
+    check("signing out removes the row", store.session_info(mine), None)
+
+    section("saved runs — a guest or preview key keeps at most 100 in total")
+    total = 100
+
+    def saved(tier, key_id):
+        return [r["ticker"] for r in store._rows(
+            "SELECT ticker FROM research_runs WHERE tier = ? AND guest_key_id IS ? "
+            "ORDER BY id", (tier, key_id))]
+
+    keep_id, _, _ = store.create_guest_key("many-runs")
+    other_id, _, _ = store.create_guest_key("other-runs")
+    store.save_research_run("OTHER", "model_court", "guest", other_id, {})
+    for i in range(total + 5):
+        store.save_research_run(f"T{i}", "model_court", "guest", keep_id, {})
+    kept = saved("guest", keep_id)
+    check("the total is capped across tickers", len(kept), total)
+    check("...keeping the newest", (kept[0], kept[-1]), ("T5", f"T{total + 4}"))
+    check("...and another key's runs are untouched", len(saved("guest", other_id)), 1)
+    before_owner = len(saved("owner", None))
+    for i in range(total + 5):
+        store.save_research_run(f"OW{i}", "synthesis", "owner", None, {})
+    check("the owner has no total limit", len(saved("owner", None)) - before_owner, total + 5)
+    one_id, _, _ = store.create_guest_key("one-ticker")
+    for i in range(store.RESEARCH_HISTORY_LIMIT + 3):
+        store.save_research_run("SAME", "model_court", "guest", one_id, {})
+    check("the per-ticker limit still applies",
+          len(saved("guest", one_id)), store.RESEARCH_HISTORY_LIMIT)
+
+    section("access requests — the form and Google queues are counted separately")
+
+    def ask(who, via):
+        return store.create_access_request(f"{who}@q.example", f"{who}@q.example", "", via=via)[0]
+
+    def empty_queue():
+        store._exec("DELETE FROM access_requests")
+
+    real_limits = store._MAX_PENDING, store._MAX_REQUESTS
+    try:
+        for limit, name in (("_MAX_PENDING", "waiting"), ("_MAX_REQUESTS", "total")):
+            for full, free in (("form", "google"), ("google", "form")):
+                empty_queue()
+                store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+                setattr(store, limit, 2)
+                got = [ask(f"{full}{i}", full) for i in range(3)]
+                check(f"the {full} queue closes at its {name} limit", got, ["ok", "ok", "closed"])
+                check(f"...and the {free} queue stays open", ask(f"{free}0", free), "ok")
+    finally:
+        store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+        empty_queue()
+
+    section("the owner can delete an access request")
+    api._rate_limit_store.clear()
+    api._auth_fail_store.clear()
+
+    def filed(who):
+        store.create_access_request(f"{who}@del.example", f"{who}@del.example", "")
+        return next(r["id"] for r in store.list_access_requests()
+                    if r["email_norm"] == f"{who}@del.example")
+
+    def there(req_id):
+        return store.get_access_request(req_id) is not None
+
+    owner = owner_client()
+    _, friend_raw, _ = store.create_guest_key("kept")
+    friend = TestClient(api.app)
+    friend.post("/api/session", json={"key": friend_raw})
+    keys_before = store.list_guest_keys()
+    for status in ("pending", "approved", "denied"):
+        req_id = filed(status)
+        if status != "pending":
+            store.decide_access_request(req_id, status)
+        url = f"/api/admin/access-requests/{req_id}"
+        check(f"keyless DELETE is 401 ({status})",
+              (TestClient(api.app).delete(url).status_code, there(req_id)), (401, True))
+        check(f"a guest's DELETE is 403 ({status})",
+              (friend.delete(url).status_code, there(req_id)), (403, True))
+        r = owner.delete(url)
+        check(f"the owner deletes a request ({status})",
+              (r.status_code, r.json(), there(req_id)), (200, {"ok": True}, False))
+        check(f"...and a second DELETE is 404 ({status})", owner.delete(url).status_code, 404)
+        check(f"...and the same address can ask again ({status})",
+              store.create_access_request(f"{status}@del.example", f"{status}@del.example", ""),
+              ("ok", True))
+    check("an id no database can hold is unknown, not an error",
+          owner.delete(f"/api/admin/access-requests/{2 ** 70}").status_code, 404)
+    check("deleting requests changed no guest key or session",
+          (store.list_guest_keys(), friend.get("/api/portfolio").status_code), (keys_before, 200))
+
+    store._exec("DELETE FROM access_requests")
+    real_pending = store._MAX_PENDING
+    store._MAX_PENDING = 1
+    try:
+        first = filed("first")
+        full = store.create_access_request("next@del.example", "next@del.example", "")[0]
+        owner.delete(f"/api/admin/access-requests/{first}")
+        freed = store.create_access_request("next@del.example", "next@del.example", "")[0]
+        check("deleting a waiting request frees its place in the queue", (full, freed), ("closed", "ok"))
+    finally:
+        store._MAX_PENDING = real_pending
+        store._exec("DELETE FROM access_requests")
+
+    section("HR preview key — revoked, then reset")
+    api._rate_limit_store.clear()
+    api._auth_fail_store.clear()
+    store.reset_hr_budget(hr_id)
+    store.revoke_all_guest_access()
+
+    def unlock_hr():
+        return TestClient(api.app).post("/api/session", json={"key": hr_key})
+
+    r = unlock_hr()
+    check("a revoked preview key is refused", r.status_code, 401)
+    check("...and told it was revoked, not that its runs are used",
+          ("revoked" in r.json().get("error", ""), "used" in r.json().get("error", "")),
+          (True, False))
+    r = owner_client().post("/api/admin/hr-key/reset")     # oc was signed out above
+    check("reset reports a usable key", r.json().get("usage", {}).get("revoked"), False)
+    check("...and it unlocks again", unlock_hr().status_code, 200)
+    dead_id, dead_raw, _ = store.create_guest_key("stays-revoked")
+    store.revoke_guest_key(dead_id)
+    check("reset refuses a guest key", store.reset_hr_budget(dead_id), False)
+    check("...which stays revoked", store.guest_key_for(dead_raw)["dead"], "revoked")
+
+    section("numbers from Yahoo — NaN and infinity count as missing")
+    from tools import oil_price, stock_data
+    for bad in (float("nan"), float("inf"), float("-inf"), "Infinity", "NaN"):
+        check(f"_safe_float({bad!r}) gives the default",
+              stock_data._safe_float(bad, "missing"), "missing")
+    check("an ordinary number still converts", stock_data._safe_float("2.5"), 2.5)
+
+    import pandas as pd
+
+    real_ticker = oil_price.yf.Ticker
+
+    def brent(close, info):
+        class _T:
+            def __init__(self, _symbol):
+                self.info = info
+
+            def history(self, **_k):
+                return pd.DataFrame({"Close": [close] if close is not None else []})
+
+        oil_price.yf.Ticker = _T
+        oil_price._last = None          # the last price is kept otherwise
+        try:
+            return oil_price.get_brent_price()
+        finally:
+            oil_price.yf.Ticker = real_ticker
+
+    for bad in (float("nan"), float("inf")):
+        check(f"a {bad} Brent close is no price", brent(bad, {}), None)
+        check(f"a {bad} Brent quote is no price", brent(None, {"regularMarketPrice": bad}), None)
+    check("an ordinary Brent close is read", brent(74.3, {}), 74.3)
+
+    nan, inf = float("nan"), float("inf")
+    for bad in (None, nan, inf):
+        check(f"a Brent close of {bad} falls through to the quote",
+              brent(bad, {"regularMarketPrice": 71.0, "previousClose": 70.0}), 71.0)
+        check(f"a Brent quote of {bad} falls through to the previous close",
+              brent(nan, {"regularMarketPrice": bad, "previousClose": 70.0}), 70.0)
+    check("no usable Brent source is no price",
+          brent(nan, {"regularMarketPrice": inf, "previousClose": nan}), None)
+
+    real_yf = stock_data.yf.Ticker
+
+    def stock_price(**info):
+        stock_data.yf.Ticker = lambda _symbol: type("T", (), {"info": {"shortName": "S", **info}})()
+        try:
+            return stock_data.get_price_and_fundamentals("AAPL").get("price")
+        finally:
+            stock_data.yf.Ticker = real_yf
+
+    for bad in (None, nan, inf):
+        check(f"a market price of {bad} falls through to the current price",
+              stock_price(regularMarketPrice=bad, currentPrice=12.0, previousClose=11.0), 12.0)
+        check(f"...and then to the previous close ({bad})",
+              stock_price(regularMarketPrice=bad, currentPrice=bad, previousClose=11.0), 11.0)
+    check("no usable price source is no price",
+          stock_price(regularMarketPrice=nan, currentPrice=inf, previousClose=nan), None)
+
+    section("SQLite — a failed write does not block the next one")
+    api._rate_limit_store.clear()
+    free_id, _, _ = store.create_guest_key("after-failure")
+    huge = 2 ** 70
+    for name, write in (
+        ("_exec", lambda: store._exec("DELETE FROM meta WHERE key = ?", (huge,))),
+        ("deciding a request", lambda: store.decide_access_request(huge, "denied")),
+        ("reopening a request", lambda: store.reopen_access_request(huge)),
+        ("revoking a key", lambda: store.revoke_guest_key(huge)),
+        ("saving a run", lambda: store.save_research_run("AAPL", "synthesis", "guest", huge, {})),
+        ("filing a request", lambda: store.create_access_request("x@q.example", "\ud800", "")),
+    ):
+        try:
+            write()
+            failed = False
+        except (OverflowError, UnicodeEncodeError):
+            failed = True
+        check(f"CONTROL: {name} fails on a value SQLite cannot take", failed, True)
+        check(f"...and no transaction is left open ({name})", store._conn.in_transaction, False)
+        store._conn.rollback()
+    check("a guest stage can still be claimed",
+          store.consume_guest_unit(free_id, "NVDA", "report"), "ok")
 
     # ── Final cost assertion ───────────────────────────────────────────────
     section("cost — no unintended provider call remains outstanding")

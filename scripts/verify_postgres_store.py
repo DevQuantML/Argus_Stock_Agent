@@ -109,7 +109,7 @@ def _reset_schema():
     conn = store._connect()
     with conn.cursor() as cur:
         cur.execute(
-            "DROP TABLE IF EXISTS research_runs, guest_key_uses, guest_keys, "
+            "DROP TABLE IF EXISTS research_runs, guest_key_uses, key_run_units, guest_keys, "
             "sessions, access_requests, watchlist, positions, profile, "
             "outlook, meta CASCADE"
         )
@@ -138,6 +138,31 @@ def main():
 
     store.destroy_session(token)
     check("a destroyed session no longer resolves", store.session_info(token), None)
+
+    old_secret = os.environ.get("AGENT_SECRET")
+    try:
+        os.environ["AGENT_SECRET"] = "harness-secret-one"
+        token, _ = store.create_session("owner")
+        os.environ["AGENT_SECRET"] = "harness-secret-two"
+        check("a session is not found under a changed AGENT_SECRET",
+              store.session_info(token), None)
+        os.environ["AGENT_SECRET"] = "harness-secret-one"
+        check("...and is found again with the old one back",
+              store.session_info(token) is not None, True)
+        store.destroy_session(token)
+    finally:
+        if old_secret is None:
+            os.environ.pop("AGENT_SECRET", None)
+        else:
+            os.environ["AGENT_SECRET"] = old_secret
+
+    mine, _ = store.create_session("owner")
+    other, _ = store.create_session("owner")
+    check("revoking other owner sessions removes at least the other",
+          store.revoke_other_owner_sessions(mine) >= 1, True)
+    check("...the other is gone", store.session_info(other), None)
+    check("...and the caller's is kept", store.session_info(mine) is not None, True)
+    store.destroy_session(mine)
 
     past = datetime.now(timezone.utc) - timedelta(days=1)
     expired_token, _ = store.create_session("owner", expires_at=past)
@@ -203,6 +228,86 @@ def main():
     guest_runs = store.list_research_runs("NVDA", "guest", key_id, limit=100)
     check("...but it appears in that guest's own scoped history",
           any(r["payload"].get("i") == "guest-run" for r in guest_runs), True)
+
+    section("saved runs — a guest or preview key keeps at most 100 in total")
+
+    def saved(tier, key):
+        return [r["ticker"] for r in store._rows(
+            "SELECT ticker FROM research_runs WHERE tier = %s "
+            "AND guest_key_id IS NOT DISTINCT FROM %s ORDER BY id", (tier, key))]
+
+    many_id, _, _ = store.create_guest_key("pg-many")
+    for i in range(105):
+        store.save_research_run(f"T{i}", "model_court", "guest", many_id, {})
+    kept = saved("guest", many_id)
+    check("the total is capped across tickers", len(kept), 100)
+    check("...keeping the newest", (kept[:1], kept[-1:]), (["T5"], ["T104"]))
+    before_owner = len(saved("owner", None))
+    for i in range(105):
+        store.save_research_run(f"OW{i}", "synthesis", "owner", None, {})
+    check("the owner has no total limit", len(saved("owner", None)) - before_owner, 105)
+
+    section("preview runs — two server copies share one allowance")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("store_second", store.__file__)
+    second = importlib.util.module_from_spec(spec)     # own lock, own connection
+    spec.loader.exec_module(second)
+    second._connect()
+    wrong, raised = [], []
+    for n in range(20):
+        hid = store.find_or_create_derived_key(f"hr_race_{n}")["id"]
+        for t in "ABCD":
+            store.consume_run_unit(hid, t, "court", "court")
+        gate = threading.Barrier(2)
+
+        def _race(copy, ticker):
+            try:
+                gate.wait(timeout=10)
+                copy.consume_run_unit(hid, ticker, "court", "court")
+            except Exception as exc:  # noqa: BLE001 — a thread would only print it
+                raised.append(type(exc).__name__)
+
+        pair = [threading.Thread(target=_race, args=a) for a in ((store, "E"), (second, "F"))]
+        for t in pair:
+            t.start()
+        for t in pair:
+            t.join()
+        used = store.hr_usage(hid)["runs_used"]
+        if used != 5:
+            wrong.append(used)
+    check("neither copy fails in 20 races", raised, [])
+    check("the fifth run is claimed exactly once in each", wrong, [])
+    second._reset_conn()
+
+    section("preview key — reset makes a revoked key usable again")
+    hid = store.find_or_create_derived_key("hr_revoked")["id"]
+    store.revoke_all_guest_access()
+    check("CONTROL: revoked", store.hr_usage(hid)["revoked"], True)
+    check("reset succeeds", store.reset_hr_budget(hid), True)
+    check("...and lifts the revocation", store.hr_usage(hid)["revoked"], False)
+    gid, graw, _ = store.create_guest_key("pg-dead")
+    store.revoke_guest_key(gid)
+    check("reset refuses a guest key", store.reset_hr_budget(gid), False)
+    check("...which stays revoked", store.guest_key_for(graw)["dead"], "revoked")
+
+    section("access requests — the form and Google queues are counted separately")
+
+    def ask(who, via):
+        return store.create_access_request(f"{who}@q.example", f"{who}@q.example", "", via=via)[0]
+
+    real_limits = store._MAX_PENDING, store._MAX_REQUESTS
+    try:
+        for limit, name in (("_MAX_PENDING", "waiting"), ("_MAX_REQUESTS", "total")):
+            for full, free in (("form", "google"), ("google", "form")):
+                store._exec("DELETE FROM access_requests")
+                store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+                setattr(store, limit, 2)
+                got = [ask(f"{full}{i}", full) for i in range(3)]
+                check(f"the {full} queue closes at its {name} limit", got, ["ok", "ok", "closed"])
+                check(f"...and the {free} queue stays open", ask(f"{free}0", free), "ok")
+    finally:
+        store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+        store._exec("DELETE FROM access_requests")
 
     # ── Access requests — anti-enumeration ──────────────────────────────
     section("a database that goes to sleep by itself — the next visitor sees no error")
@@ -281,6 +386,26 @@ def main():
     check("...which puts it back in pending",
           store.get_access_request(req["id"])["status"], "pending")
 
+    section("access requests — deleting")
+    check("a request is deleted", store.delete_access_request(req["id"]), True)
+    check("...and is gone", store.get_access_request(req["id"]), None)
+    check("an unknown id says there was none", store.delete_access_request(req["id"]), False)
+    check("so does an id no database can hold", store.delete_access_request(2 ** 70), False)
+    check("the same address can ask again",
+          store.create_access_request("a@example.com", "a@example.com", ""), ("ok", True))
+    real_pending = store._MAX_PENDING
+    try:
+        store._exec("DELETE FROM access_requests")
+        store._MAX_PENDING = 1
+        store.create_access_request("one@q.example", "one@q.example", "")
+        full = store.create_access_request("two@q.example", "two@q.example", "")[0]
+        store.delete_access_request(store.list_access_requests()[0]["id"])
+        freed = store.create_access_request("two@q.example", "two@q.example", "")[0]
+        check("deleting a waiting request frees its place in the queue", (full, freed), ("closed", "ok"))
+    finally:
+        store._MAX_PENDING = real_pending
+        store._exec("DELETE FROM access_requests")
+
 
 try:
     main()
@@ -292,7 +417,7 @@ finally:
             conn = store._connect()
             with conn.cursor() as cur:
                 cur.execute(
-                    "DROP TABLE IF EXISTS research_runs, guest_key_uses, guest_keys, "
+                    "DROP TABLE IF EXISTS research_runs, guest_key_uses, key_run_units, guest_keys, "
                     "sessions, access_requests, watchlist, positions, profile, "
                     "outlook, meta CASCADE"
                 )

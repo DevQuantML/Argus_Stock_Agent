@@ -1,5 +1,6 @@
 """
-tools/fx.py — currency conversion for cross-listed equities.
+tools/fx.py — currency conversion for cross-listed equities and for a portfolio
+held in more than one currency.
 
 Why this module exists
 ----------------------
@@ -27,6 +28,8 @@ import math
 import re
 import threading
 import time
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 import yfinance as yf
 
@@ -44,6 +47,29 @@ _cache_lock = threading.Lock()
 # validate_ticker() is not used here because it rejects a six-letter base
 # before the `=X` suffix, which is exactly the shape every FX cross has.
 _CCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+# Some markets quote in a small unit of the currency: London in pence,
+# Johannesburg in cents, Tel Aviv in agorot, Kuwait in fils (1000 to a dinar).
+# Yahoo's market value and the statements are in the main unit. The codes are
+# case-sensitive: GBp is not GBP.
+_SMALL_UNITS = {"GBp": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA": ("ILS", 100), "KWF": ("KWD", 1000)}
+
+
+def currency_code(value) -> str | None:
+    """`value` as it stands if it is three letters (GBp, ZAc and ILA are), else
+    None. Codes come from Yahoo and go into prompts."""
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{3}", value):
+        return value
+    return None
+
+
+def main_unit(price: float | None, ccy: str | None) -> tuple[float | None, str | None, int]:
+    """(price in the main unit, main currency code, quoted units per main unit)."""
+    if ccy not in _SMALL_UNITS:
+        return price, ccy, 1
+    main, units = _SMALL_UNITS[ccy]
+    return (None if price is None else price / units), main, units
 
 
 def _finite_positive(value) -> float | None:
@@ -98,6 +124,9 @@ def rate(from_ccy: str | None, to_ccy: str | None) -> dict | None:
     """
     if not isinstance(from_ccy, str) or not isinstance(to_ccy, str):
         return None
+    # Upper-casing would turn pence into pounds at a rate of 1.
+    if from_ccy in _SMALL_UNITS or to_ccy in _SMALL_UNITS:
+        return None
 
     src, dst = from_ccy.strip().upper(), to_ccy.strip().upper()
     if not _CCY_RE.match(src) or not _CCY_RE.match(dst):
@@ -138,3 +167,21 @@ def rate(from_ccy: str | None, to_ccy: str | None) -> dict | None:
     with _cache_lock:
         _cache[key] = (now, result)
     return result
+
+
+def one_currency(codes: Iterable[str | None]) -> tuple[str | None, dict[str | None, float]]:
+    """The currency to add up holdings quoted in `codes` in, and for each code
+    the factor that takes an amount quoted in it there.
+
+    That is the main currency the known ones share, else US dollars. A code whose
+    rate did not load has no factor, and neither has an unknown one beside them.
+    """
+    units = {code: main_unit(None, code)[1:] for code in codes}
+    mains = {main for main, _ in units.values() if main}
+    total = "USD" if len(mains) > 1 else next(iter(mains), None)
+
+    foreign = [main for main in mains if main != total]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = dict(zip(foreign, pool.map(lambda main: rate(main, total), foreign)))
+    rates = {total: 1.0, **{main: got["rate"] for main, got in found.items() if got}}
+    return total, {code: rates[main] / n for code, (main, n) in units.items() if main in rates}

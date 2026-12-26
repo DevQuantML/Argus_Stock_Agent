@@ -10,6 +10,9 @@ Hardening applied:
 """
 
 import logging
+import math
+import threading
+import time
 
 import yfinance as yf
 
@@ -20,8 +23,44 @@ logger = logging.getLogger(__name__)
 
 _BRENT_TICKER = "BZ=F"
 
+# /health is not rate limited, so Yahoo is asked at these intervals, not per call.
+_KEPT_SECONDS = 300
+_FAILED_SECONDS = 30
+_clock = time.monotonic
+_last: tuple[float, float | None] | None = None     # (good until, price)
+# Held during the lookup, so that whoever arrives meanwhile waits for its answer.
+_lock = threading.Lock()
+
+
+def _price(value) -> float:
+    """Rounded price, or None when missing, NaN or infinite."""
+    if value is None:
+        return None
+    number = float(value)
+    return round(number, 2) if math.isfinite(number) else None
+
 
 def get_brent_price() -> float:
+    """
+    Current Brent crude price: the one kept from the last lookup while it is
+    fresh, a new lookup otherwise.
+
+    Returns:
+        float price on success, None on any failure.
+    """
+    global _last
+    with _lock:
+        if _last is None or _clock() >= _last[0]:
+            try:
+                price = _look_up_brent()
+            except Exception as exc:  # noqa: BLE001 — a failure like any other
+                logger.error("get_brent_price: lookup raised (%s): %s", type(exc).__name__, exc)
+                price = None
+            _last = (_clock() + (_FAILED_SECONDS if price is None else _KEPT_SECONDS), price)
+        return _last[1]
+
+
+def _look_up_brent() -> float:
     """
     Fetch current Brent crude price via Yahoo Finance.
     BZ=F = Brent crude futures (front month contract).
@@ -41,9 +80,9 @@ def get_brent_price() -> float:
         hist = brent.history(period="1d")
 
         if hist is not None and not hist.empty:
-            close_val = hist["Close"].iloc[-1]
-            if close_val is not None:
-                return round(float(close_val), 2)
+            close = _price(hist["Close"].iloc[-1])
+            if close is not None:
+                return close
 
         # Fallback to info dict
         info = brent.info
@@ -53,9 +92,10 @@ def get_brent_price() -> float:
             )
             return None
 
-        price = info.get("regularMarketPrice") or info.get("previousClose")
-        if price is not None:
-            return round(float(price), 2)
+        for field in ("regularMarketPrice", "previousClose"):
+            price = _price(info.get(field))
+            if price:
+                return price
 
         logger.debug(
             "get_brent_price: no price field found in info dict (keys=%s)",

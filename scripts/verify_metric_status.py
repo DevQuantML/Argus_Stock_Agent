@@ -7,8 +7,9 @@ asserts that the *absences* are right: every metric that does not compute must
 name the branch that declined it and classify the absence, and the cross-listed
 names must now compute rather than being declined on a units technicality.
 
-Spends nothing. yfinance statements, prices and FX crosses only — no
-Perplexity, no Groq, no /api/research path.
+Spends nothing. A first group runs on made-up companies with Yahoo stubbed; the
+rest reads yfinance statements, prices and FX crosses only — no Perplexity, no
+Groq, no /api/research path.
 
     python scripts/verify_metric_status.py            # the standing set
     python scripts/verify_metric_status.py SKHY BABA  # only these
@@ -29,7 +30,10 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
-from tools import fx                                        # noqa: E402
+import pandas as pd                                         # noqa: E402
+import yfinance as yf                                       # noqa: E402
+
+from tools import fundamentals, fx                          # noqa: E402
 from tools.quant import (METHODOLOGICAL, STRUCTURAL,        # noqa: E402
                          TRANSIENT, UNSUPPORTED,
                          get_quant_metrics)
@@ -76,6 +80,322 @@ results: list[tuple[str, str, str]] = []
 
 def check(name: str, ok: bool | None, note: str = "") -> None:
     results.append(("SKIP" if ok is None else ("PASS" if ok else "FAIL"), name, note))
+
+
+# ── Offline checks on made-up companies ────────────────────────────────────
+# Yahoo is replaced by a stub, so these cover the cases no live ticker can be
+# relied on to stay in: prices in pence, several share classes, heavy debt,
+# blank cells.
+
+_NAN = float("nan")
+_STUB_INFO = {
+    "quoteType": "EQUITY", "sector": "Technology", "currency": "USD",
+    "financialCurrency": "USD", "regularMarketPrice": 100.0, "marketCap": 1e11,
+    "sharesOutstanding": 1e9, "impliedSharesOutstanding": 1e9, "beta": 1.0,
+    "forwardPE": 20.0, "earningsGrowth": 0.2, "revenueGrowth": 0.1,
+}
+_STUB_INC = {"Operating Income": [2e10], "Pretax Income": [2e10], "Tax Provision": [4e9]}
+_STUB_BAL = {"Stockholders Equity": [5e10], "Total Debt": [1e10],
+             "Cash And Cash Equivalents": [5e9]}
+_STUB_CF = {"Free Cash Flow": [8e9, 7e9, 6e9, 5e9]}
+_STUB_FX = {"USDGBP=X": 0.8}
+
+
+def _stubbed(info=None, inc=None, bal=None, cf=None, drop=(),
+             no_statements=False) -> dict:
+    """get_quant_metrics() for one made-up company."""
+    the_info = {k: v for k, v in {**_STUB_INFO, **(info or {})}.items() if k not in drop}
+
+    def frame(rows):
+        n = max(len(v) for v in rows.values())
+        return pd.DataFrame(
+            {pd.Timestamp(2025 - i, 12, 31): [v[i] if i < len(v) else _NAN for v in rows.values()]
+             for i in range(n)}, index=list(rows))
+
+    class Fake:
+        def __init__(self, symbol):
+            self.symbol = symbol
+            self.info = ({"regularMarketPrice": _STUB_FX.get(symbol)}
+                         if symbol.endswith("=X") else dict(the_info))
+            self.income_stmt = frame(inc or _STUB_INC)
+            self.balance_sheet = frame(bal or _STUB_BAL)
+            self.cashflow = frame(cf or _STUB_CF)
+            if no_statements:
+                self.income_stmt = self.balance_sheet = self.cashflow = pd.DataFrame()
+
+        def history(self, **_):
+            return pd.DataFrame({"Close": [100.0 + (i % 2) + i * 0.01 for i in range(250)]})
+
+    real = yf.Ticker
+    yf.Ticker = Fake
+    fundamentals._cache.clear()
+    fx._cache.clear()
+    try:
+        return get_quant_metrics("STUB")
+    finally:
+        yf.Ticker = real
+        fundamentals._cache.clear()
+        fx._cache.clear()
+
+
+def _dcf_shares(q: dict):
+    a = q.get("dcf_assumptions") or {}
+    return a.get("shares_used"), a.get("shares_source") or ""
+
+
+def _dcf_flags(q: dict) -> list[str]:
+    return [f for f in q.get("quant_flags", []) if f.startswith(("DCF", "Reverse DCF"))]
+
+
+def offline_checks() -> None:
+    base = _stubbed()
+    value, upside = base.get("dcf_intrinsic_value"), base.get("dcf_upside_pct")
+    check("[stub] baseline company has a DCF", value is not None and value > 0, str(value))
+    check("[stub] a USD value is stated with $",
+          any(f"${value}" in f for f in _dcf_flags(base)), str(_dcf_flags(base)))
+
+    # -- which share count --
+    two = _stubbed({"sharesOutstanding": 0.48e9})
+    used, source = _dcf_shares(two)
+    check("[share classes] every class is counted", used == 1e9, f"shares_used={used}")
+    check("[share classes] value matches the all-shares value",
+          two.get("dcf_intrinsic_value") == value, f"{two.get('dcf_intrinsic_value')} vs {value}")
+    check("[share classes] the source is named", "implied" in source.lower(), repr(source))
+
+    cap = _stubbed({"sharesOutstanding": 0.48e9}, drop=("impliedSharesOutstanding",))
+    used, source = _dcf_shares(cap)
+    check("[no implied count] market value over price is used", used == 1e9, f"shares_used={used}")
+    check("[no implied count] the source is named", "market" in source.lower(), repr(source))
+
+    last = _stubbed({"sharesOutstanding": 0.5e9},
+                    drop=("impliedSharesOutstanding", "marketCap"))
+    used, source = _dcf_shares(last)
+    check("[neither] sharesOutstanding is used", used == 0.5e9, f"shares_used={used}")
+    check("[neither] the source is named", "shares outstanding" in source.lower(), repr(source))
+
+    pence_cap = _stubbed({"currency": "GBp", "financialCurrency": "GBP",
+                          "regularMarketPrice": 10000.0},
+                         drop=("impliedSharesOutstanding",))
+    used, _ = _dcf_shares(pence_cap)
+    check("[GBp, no implied count] the price is taken in pounds", used == 1e9, f"shares_used={used}")
+
+    # -- prices quoted in a small unit --
+    for quoted, main, units in (("GBp", "GBP", 100), ("ZAc", "ZAR", 100), ("ILA", "ILS", 100),
+                                ("KWF", "KWD", 1000)):
+        q = _stubbed({"currency": quoted, "financialCurrency": main,
+                      "regularMarketPrice": 100.0 * units})
+        iv = q.get("dcf_intrinsic_value")
+        check(f"[{quoted}] the value is in the price's own unit",
+              iv is not None and abs(iv - value * units) < units / 100, f"{iv} vs {value * units}")
+        check(f"[{quoted}] upside is the same as in the main unit",
+              q.get("dcf_upside_pct") == upside, f"{q.get('dcf_upside_pct')} vs {upside}")
+        grid = q.get("dcf_sensitivity") or []
+        check(f"[{quoted}] the grid is in the price's unit too",
+              len(grid) == 9 and iv is not None and abs(grid[4]["intrinsic"] - iv) < 0.02,
+              str(grid[4:5]))
+        check(f"[{quoted}] FCF yield is unchanged",
+              q.get("fcf_yield") == base.get("fcf_yield"),
+              f"{q.get('fcf_yield')} vs {base.get('fcf_yield')}")
+        check(f"[{quoted}] same currency is not a mismatch",
+              "currency_mismatch" not in q, str(q.get("currency_mismatch")))
+        check(f"[{quoted}] implied growth is found", q.get("dcf_implied_growth_pct")
+              == base.get("dcf_implied_growth_pct"), str(q.get("dcf_implied_growth_pct")))
+        text = " ".join(_dcf_flags(q))
+        check(f"[{quoted}] the value is stated with the code, not $",
+              f"{iv} {quoted}" in text and "$" not in text, text)
+
+    usd = _stubbed({"currency": "GBp", "financialCurrency": "USD",
+                    "regularMarketPrice": 10000.0})
+    cm = usd.get("currency_mismatch") or {}
+    check("[GBp, USD statements] USD is converted to GBP",
+          cm.get("market") == "GBP" and cm.get("rate") == 0.8, str(cm))
+    iv = usd.get("dcf_intrinsic_value")
+    check("[GBp, USD statements] value is converted and given in pence",
+          iv is not None and abs(iv - value * 80) < 1, f"{iv} vs {value * 80}")
+    check("[GBp, USD statements] FCF yield is converted",
+          usd.get("fcf_yield") == round(base.get("fcf_yield") * 0.8, 2), str(usd.get("fcf_yield")))
+    check("FX gives no rate for a small-unit code", fx.rate("GBP", "GBp") is None)
+
+    # -- debt larger than the value --
+    debt = _stubbed(bal={**_STUB_BAL, "Total Debt": [9e11]})
+    s = (debt.get("metric_status") or {}).get("dcf", {})
+    check("[heavy debt] the DCF is declined as structural",
+          s.get("state") == "unavailable" and s.get("nature") == STRUCTURAL, str(s))
+    check("[heavy debt] the reason names net debt and present value",
+          "net debt" in s.get("reason", "").lower()
+          and "present value" in s.get("reason", "").lower(), s.get("reason", ""))
+    check("[heavy debt] it says what would resolve it", bool(s.get("resolves")))
+    leaked = [k for k in ("dcf_intrinsic_value", "dcf_upside_pct", "dcf_sensitivity",
+                          "dcf_implied_growth_pct", "dcf_assumptions") if k in debt]
+    check("[heavy debt] no value, upside or grid", not leaked, str(leaked))
+    check("[heavy debt] no DCF flag", not _dcf_flags(debt), str(_dcf_flags(debt)))
+
+    thin = _stubbed(bal={**_STUB_BAL, "Total Debt": [1.6e11]})
+    cells = [c["intrinsic"] for c in thin.get("dcf_sensitivity") or []]
+    check("[debt near the value] no grid cell is below zero",
+          len(cells) == 9 and min(cells) == 0, str(cells))
+
+    # -- true reasons: growth --
+    def growth_reason(flows):
+        q = _stubbed(cf={"Free Cash Flow": flows}, drop=("revenueGrowth",))
+        return (q.get("metric_status") or {}).get("dcf", {}).get("reason", "")
+
+    short = growth_reason([8e9, 7e9])
+    check("[two years] the reason is too few years",
+          "2 year" in short and "crosses zero" not in short, short)
+    crossing = growth_reason([8e9, -1e9, 6e9, 5e9])
+    check("[sign change] the reason is that it crosses zero",
+          "crosses zero" in crossing and "year(s)" not in crossing, crossing)
+
+    gap = _stubbed(cf={"Free Cash Flow": [8e9, 6e9, _NAN, 4e9]})
+    used = (gap.get("dcf_assumptions") or {}).get("growth_rate_used")
+    check("[blank middle year] growth is spread over three years",
+          used == round(2 ** (1 / 3) - 1, 4), str(used))
+    years = (((gap.get("sources") or {}).get("dcf") or {}).get("growth") or {}).get("years")
+    check("[blank middle year] the span is reported as 3", years == 3, str(years))
+
+    # -- true reasons: a blank newest cell --
+    inc = {**_STUB_INC, "Operating Income": [_NAN, 1.9e10], "EBIT": [2e10, 1.8e10]}
+    q = _stubbed({"sector": "Financial Services", "industry": "Credit Services"}, inc=inc)
+    roic = (q.get("sources") or {}).get("roic") or {}
+    check("[blank newest cell] the filled row for that year is used",
+          roic.get("operating_income") == 2e10, str(roic.get("operating_income")))
+    check("[blank newest cell] a payments company is not treated as a bank",
+          q.get("fcf_yield") is not None and q.get("dcf_intrinsic_value") is not None,
+          str(q.get("missing_metrics")))
+    inc = {**_STUB_INC, "Operating Income": [_NAN, 1.9e10], "EBIT": [_NAN, 1.8e10]}
+    q = _stubbed(inc=inc)
+    check("[blank newest cell] an older year is never borrowed", q.get("roic") is None,
+          str(q.get("roic")))
+
+    # -- a value that only rounds to zero is not a debt problem --
+    q = _stubbed({"impliedSharesOutstanding": 1e14}, bal={**_STUB_BAL, "Total Debt": [0.0]})
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[value rounds to 0.00] declined with a reason about rounding",
+          s.get("state") == "unavailable" and "rounds to 0.00" in s.get("reason", ""), str(s))
+    check("[value rounds to 0.00] debt is not blamed",
+          "debt" not in s.get("reason", "").lower() and "dcf_intrinsic_value" not in q,
+          s.get("reason", ""))
+
+    # -- statements that did not load are a feed problem, not a short history --
+    q = _stubbed({"freeCashflow": 8e9}, drop=("revenueGrowth",), no_statements=True)
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[no statements] the DCF gap is transient and says they did not load",
+          s.get("nature") == TRANSIENT and "did not load" in s.get("reason", "")
+          and "year(s)" not in s.get("reason", ""), str(s))
+    check("[no statements] it is not passed on as a finding",
+          not any(f.startswith("dcf not formed") for f in q.get("quant_flags", [])))
+    q = _stubbed({"freeCashflow": 8e9}, cf={"Operating Cash Flow": [9e9]},
+                 drop=("revenueGrowth",))
+    s = (q.get("metric_status") or {}).get("dcf", {})
+    check("[loaded, no free cash flow line] stays structural with its own reason",
+          s.get("nature") == STRUCTURAL and "no free-cash-flow figures" in s.get("reason", ""),
+          str(s))
+
+    # -- an operating-income row whose newest cell is blank --
+    blank = {**_STUB_INC, "Operating Income": [_NAN, 1.9e10], "EBIT": [_NAN, 1.8e10]}
+    for label, info in (("payments company", {"sector": "Financial Services",
+                                              "industry": "Credit Services"}),
+                        ("industrial", {})):
+        q = _stubbed(info, inc=blank)
+        s = (q.get("metric_status") or {}).get("roic", {})
+        check(f"[blank newest cell, {label}] ROIC is transient and says it is blank",
+              s.get("nature") == TRANSIENT and "blank" in s.get("reason", "")
+              and "carries no" not in s.get("reason", ""), str(s))
+        check(f"[blank newest cell, {label}] not the bank signature",
+              q.get("fcf_yield") is not None and q.get("dcf_intrinsic_value") is not None,
+              str(q.get("missing_metrics")))
+    bank = {"Pretax Income": [2e10], "Tax Provision": [4e9],
+            "Other Non Operating Income Expenses": [_NAN]}
+    q = _stubbed({"sector": "Financial Services", "industry": "Banks - Diversified"}, inc=bank)
+    natures = {m: (q.get("metric_status") or {}).get(m, {}).get("nature")
+               for m in ("roic", "fcf_yield", "dcf")}
+    check("[no operating-income row] a financial filer is still read as a bank",
+          set(natures.values()) == {UNSUPPORTED}, str(natures))
+
+    empty = {**_STUB_INC, "Operating Income": [_NAN, _NAN], "EBIT": [_NAN, _NAN]}
+    q = _stubbed({"sector": "Financial Services", "industry": "Banks - Diversified"}, inc=empty)
+    natures = {m: (q.get("metric_status") or {}).get(m, {}).get("nature")
+               for m in ("roic", "fcf_yield", "dcf")}
+    check("[row blank in every year, financial] read as a bank",
+          set(natures.values()) == {UNSUPPORTED}, str(natures))
+    q = _stubbed(inc=empty)
+    s = (q.get("metric_status") or {}).get("roic", {})
+    check("[row blank in every year, industrial] same reason as no row",
+          s.get("nature") == STRUCTURAL
+          and "carries no operating-income line" in s.get("reason", ""), str(s))
+
+    # -- true reasons: very high growth --
+    q = _stubbed({"earningsGrowth": 1.2})
+    reason = (q.get("metric_status") or {}).get("peg_ratio", {}).get("reason", "")
+    text = reason + " " + " ".join(f for f in q.get("quant_flags", []) if f.startswith("PEG"))
+    check("[120% growth] the reason states the growth", "120%" in reason, reason)
+    check("[120% growth] no unchecked cause is claimed",
+          not any(w in text.lower() for w in ("prior-year base", "base-effect", "base effect",
+                                              "recovery")), text)
+
+    for pe in (150.0, -5.0):
+        q = _stubbed({"earningsGrowth": 1.2, "forwardPE": pe})
+        reason = (q.get("metric_status") or {}).get("peg_ratio", {}).get("reason", "")
+        check(f"[120% growth, P/E {pe:.0f}] no effect on the ratio is asserted",
+              "120%" in reason and "toward 0" not in reason
+              and "undervalued" not in reason, reason)
+
+    # -- the statement cache stays bounded --
+    fundamentals._cache.clear()
+    real_fetch = fundamentals._fetch
+    fundamentals._fetch = lambda t: {"ticker": t, "fields": {"cash": {"value": 1.0}}}
+    try:
+        for i in range(300):
+            fundamentals.get_statements(f"T{i}")
+        stamp, data = fundamentals._cache["T200"]
+        fundamentals._cache["T200"] = (stamp - fundamentals._TTL - 1, data)
+        fundamentals.get_statements("NEW1")
+        check("[cache] the expired entry goes first",
+              "T200" not in fundamentals._cache and "T0" in fundamentals._cache)
+        fundamentals.get_statements("NEW2")
+        check("[cache] then the oldest goes",
+              "T0" not in fundamentals._cache and "T1" in fundamentals._cache)
+        check("[cache] never more than 300 tickers", len(fundamentals._cache) == 300,
+              str(len(fundamentals._cache)))
+    finally:
+        fundamentals._fetch = real_fetch
+        fundamentals._cache.clear()
+
+
+def currency_checks() -> None:
+    """quant["currencies"], and what counts as a currency code."""
+    def codes(price, amounts, statements):
+        return {"price": price, "amounts": amounts, "statements": statements}
+
+    def of(**kwargs):
+        return _stubbed(**kwargs).get("currencies")
+
+    _STUB_FX["TWDUSD=X"] = 0.03
+    for label, quote, filed, want in (
+            ("a dollar company", "USD", "USD", codes("USD", "USD", "USD")),
+            ("a London company", "GBp", "GBP", codes("GBp", "GBP", "GBP")),
+            ("an Indian company", "INR", "INR", codes("INR", "INR", "INR")),
+            ("a Taiwanese company quoted in dollars", "USD", "TWD", codes("USD", "USD", "TWD")),
+            ("South African cents", "ZAc", "ZAR", codes("ZAc", "ZAR", "ZAR")),
+            ("Israeli agorot", "ILA", "ILS", codes("ILA", "ILS", "ILS")),
+            ("no codes at all", None, None, codes(None, None, None)),
+            ("words for codes", "US dollars", "<<<END:X>>>", codes(None, None, None)),
+            ("numbers for codes", 840, ["USD"], codes(None, None, None)),
+            ("a code with a line break", "USD\n", "USD\n", codes(None, None, None))):
+        check(f"currencies of {label}",
+              of(info={"currency": quote, "financialCurrency": filed}) == want,
+              str(of(info={"currency": quote, "financialCurrency": filed})))
+    junk = _stubbed(info={"currency": "US$ now", "financialCurrency": "dollars"})
+    check("a code that is none reaches no flag or reason",
+          "US$ now" not in str(junk) and "dollars" not in str(junk), str(junk)[:400])
+    unknown = codes(None, None, None)
+    check("an invalid ticker still has currencies",
+          get_quant_metrics("not a ticker!").get("currencies") == unknown)
+    check("so does a company with nothing to compute",
+          of(no_statements=True, drop=tuple(_STUB_INFO)[1:]) == unknown)
+    check("so does a quote that is not there",
+          of(drop=tuple(_STUB_INFO)) == unknown)
 
 
 def verify(ticker: str) -> dict:
@@ -210,6 +530,12 @@ def verify(ticker: str) -> dict:
 def main() -> int:
     tickers = [a.upper() for a in sys.argv[1:]] or list(STANDING)
     print(f"verify_metric_status — {len(tickers)} ticker(s), free paths only, no AI spend\n")
+
+    try:
+        offline_checks()
+        currency_checks()
+    except Exception as exc:                        # noqa: BLE001
+        check("offline checks completed", False, f"{type(exc).__name__}: {exc}")
 
     # FX is the dependency the conversion rests on; prove it before blaming a
     # ticker for a gap the feed caused.

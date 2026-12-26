@@ -9,11 +9,11 @@
      2. Any string that originated from an LLM or from yfinance goes through
         textContent or renderMarkdown — never innerHTML with raw input. */
 
-import { renderMarkdown, escapeHtml } from './md.js?v=46';
-import { sparkline } from './chart.js?v=46';
-import * as prefs from './theme.js?v=46';
+import { renderMarkdown, escapeHtml } from './md.js?v=47';
+import { sparkline } from './chart.js?v=47';
+import * as prefs from './theme.js?v=47';
 import { HR_WELCOME_TITLE, HR_WELCOME_BODY, HR_FAREWELL_TITLE, HR_FAREWELL_BODY,
-         HR_FAREWELL_BUTTON } from './copy.js?v=46';
+         HR_FAREWELL_BUTTON } from './copy.js?v=47';
 
 export const $  = (id)  => document.getElementById(id);
 export const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -25,11 +25,20 @@ const RM = window.matchMedia('(prefers-reduced-motion:reduce)').matches;
 const num = (v) =>
   (v === null || v === undefined || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
 
-export function money(v, currency = 'USD') {
+/* No default currency: an unknown one leaves the number bare, because a "$"
+   would be a claim. GBp is pence; a code with no symbol here follows the number. */
+function inCurrency(number, currency) {
+  if (!currency) return number;
+  if (currency === 'GBp') return `${number}p`;
+  const sym = { USD: '$', INR: '₹', EUR: '€', GBP: '£' }[currency];
+  return sym ? sym + number : `${number} ${currency}`;
+}
+
+export function money(v, currency) {
   const n = num(v);
   if (n === null) return '—';
-  const sym = { USD: '$', INR: '₹', EUR: '€', GBP: '£' }[currency] || '';
-  return sym + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return inCurrency(
+    n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), currency);
 }
 
 export function pct(v, digits = 2, signed = true) {
@@ -38,14 +47,15 @@ export function pct(v, digits = 2, signed = true) {
   return `${signed && n > 0 ? '+' : ''}${n.toFixed(digits)}%`;
 }
 
-export function compact(v) {
+export function compact(v, currency) {
   const n = num(v);
   if (n === null) return '—';
   const a = Math.abs(n);
-  if (a >= 1e12) return `$${(n / 1e12).toFixed(2)}T`;
-  if (a >= 1e9)  return `$${(n / 1e9).toFixed(2)}B`;
-  if (a >= 1e6)  return `$${(n / 1e6).toFixed(1)}M`;
-  return `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+  const short = a >= 1e12 ? `${(n / 1e12).toFixed(2)}T`
+              : a >= 1e9  ? `${(n / 1e9).toFixed(2)}B`
+              : a >= 1e6  ? `${(n / 1e6).toFixed(1)}M`
+              : n.toLocaleString('en-US', { maximumFractionDigits: 0 });
+  return inCurrency(short, currency);
 }
 
 const tone = (v) => (num(v) === null ? '' : num(v) >= 0 ? 'pos' : 'neg');
@@ -486,12 +496,11 @@ export function renderWatchFooter(rows, totals) {
   }
 
   const pnl = $('watch-pnl');
-  if (pnl && totals) {
-    const v = num(totals.unrealized_pnl);
-    const p = num(totals.unrealized_pnl_pct);
+  if (pnl) {
+    const v = num(totals?.unrealized_pnl);   // null when no holding was counted
     pnl.textContent = v === null ? '—'
-      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v))} (${pct(p)})`;
-    pnl.className = `tabnum ${tone(v)}`;
+      : `P&L ${v >= 0 ? '+' : '−'}${money(Math.abs(v), totals.currency)} (${pct(totals.unrealized_pnl_pct)})`;
+    pnl.className = `tabnum ${v === null ? 'dim' : tone(v)}`;
   }
 }
 
@@ -708,10 +717,10 @@ const METRICS = {
     key: 'dcf',
     label: 'DCF VALUE',
     help: 'Discounted Cash Flow — what the business is worth based on the cash it should generate over five years. Above the current price suggests undervaluation.',
-    read: (q, s) => {
+    read: (q) => {
       const v = num(q.dcf_intrinsic_value); if (v === null) return null;
       const up = num(q.dcf_upside_pct);
-      return { value: money(v, s?.currency), t: up === null ? '' : up >= 0 ? 'pos' : 'neg',
+      return { value: money(v, q.currencies?.price), t: up === null ? '' : up >= 0 ? 'pos' : 'neg',
                sub: up === null ? 'vs price' : `${pct(up)} ${up >= 0 ? 'upside' : 'downside'}`,
                bar: up === null ? 50 : Math.max(4, Math.min(100, 50 + up / 2)) };
     },
@@ -788,16 +797,6 @@ const METRICS = {
 
 const fmtPct1 = (v) => (num(v) === null ? '—' : `${Number(v).toFixed(1)}%`);
 
-/* compact() prefixes a currency symbol. A share count is not money. */
-const countCompact = (v) => {
-  const n = num(v);
-  if (n === null) return '—';
-  const a = Math.abs(n);
-  if (a >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (a >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  return n.toLocaleString('en-US', { maximumFractionDigits: 0 });
-};
-
 function sensitivityTable(grid, price, ccy) {
   /* Built as 3 discount rates × 3 growth rates in that nesting order. Anything
      other than a full grid means cells were dropped, and a partial table would
@@ -835,7 +834,7 @@ export function renderDcfDisclosure(container, quant, stock) {
   const a = q.dcf_assumptions;
   if (!a) return;
 
-  const ccy = stock?.currency;
+  const { price: ccy, amounts } = q.currencies || {};
   const src = q.sources || {};
   const box = el('div', 'qdisc');
 
@@ -862,7 +861,7 @@ export function renderDcfDisclosure(container, quant, stock) {
   const line = (k, v) => { rows.append(el('span', 'k', k)); rows.append(el('span', 'v', v)); };
 
   const fcfSrc = src.fcf || {};
-  line('Free cash flow', `${compact(a.fcf_used)}${fcfSrc.period ? `  ·  FY ${fcfSrc.period}` : ''}`);
+  line('Free cash flow', `${compact(a.fcf_used, amounts)}${fcfSrc.period ? `  ·  FY ${fcfSrc.period}` : ''}`);
   if (fcfSrc.origin) line('FCF source', fcfSrc.origin);
 
   /* A converted DCF is a different claim from a native one — the reader is
@@ -884,12 +883,18 @@ export function renderDcfDisclosure(container, quant, stock) {
   const rSrc = src.discount_rate || {};
   line('Discount rate', `${fmtPct1(a.discount_rate * 100)}`
     + (rSrc.method === 'capm' ? `  ·  CAPM, beta ${rSrc.beta}` : '  ·  flat fallback'));
-  line('Net debt', compact(a.net_debt_used));
-  line('Shares', countCompact(a.shares_used));
+  line('Net debt', compact(a.net_debt_used, amounts));
+  line('Shares', compact(a.shares_used));   // a count, so no currency
   box.append(rows);
 
   const table = sensitivityTable(q.dcf_sensitivity, num(stock?.price), ccy);
-  if (table) box.append(table);
+  if (table) {
+    box.append(table);
+    if (q.dcf_sensitivity.some(c => num(c.intrinsic) === 0)) {
+      box.append(el('div', 'qsens-note',
+        `${money(0, ccy)}: at that rate and growth, the debt is larger than the cash flows are worth.`));
+    }
+  }
 
   container.appendChild(box);
 }
@@ -1062,10 +1067,14 @@ export function openInspector(sym, stock, quant) {
 
   body.append(el('div', 'ins-sec', 'MARKET'));
   body.append(row('Last', money(price, ccy)));
+  // Only once the answer is in: the panel opens empty while it loads.
+  if (price === null && stock?.ticker) {
+    body.append(el('div', 'hint', 'No live price for this ticker right now.'));
+  }
   body.append(row('52w high', money(stock?.['52w_high'], ccy)));
   body.append(row('52w low', money(stock?.['52w_low'], ccy)));
   body.append(row('From high', pct(stock?.pct_from_52w_high), tone(stock?.pct_from_52w_high)));
-  body.append(row('Market cap', compact(stock?.market_cap)));
+  body.append(row('Market cap', compact(stock?.market_cap, quant?.currencies?.amounts)));
   body.append(row('Analyst target', money(stock?.analyst_target, ccy)));
 
   if (mp) {
@@ -1116,7 +1125,7 @@ export function openInspector(sym, stock, quant) {
   const q = quant || {};
   if (Object.keys(q).length) {
     body.append(el('div', 'ins-sec', 'QUANT'));
-    body.append(row('DCF value', money(q.dcf_intrinsic_value, ccy)));
+    body.append(row('DCF value', money(q.dcf_intrinsic_value, q.currencies?.price)));
     body.append(row('DCF upside', pct(q.dcf_upside_pct), tone(q.dcf_upside_pct)));
     body.append(row('Implied growth', q.dcf_implied_growth_pct === undefined || q.dcf_implied_growth_pct === null
       ? '—' : `${Number(q.dcf_implied_growth_pct).toFixed(1)}%`));
@@ -1145,14 +1154,10 @@ export function openInspector(sym, stock, quant) {
     const roicSrc = src.roic;
     if (roicSrc) {
       body.append(el('div', 'ins-sec', 'ROIC INPUTS'));
-      /* These come off the filings, so they are in the reporting currency —
-         which is not the trading currency for an ADR. Say so, because
-         compact() stamps a dollar sign on everything. */
-      if (q.currency_mismatch?.financial) {
-        body.append(row('Reported in', q.currency_mismatch.financial));
-      }
-      body.append(row('Operating income', compact(roicSrc.operating_income)));
-      body.append(row('Invested capital', compact(roicSrc.invested_capital)));
+      // Straight off the filings, so not the trading currency for an ADR.
+      const filed = q.currencies?.statements;
+      body.append(row('Operating income', compact(roicSrc.operating_income, filed)));
+      body.append(row('Invested capital', compact(roicSrc.invested_capital, filed)));
       body.append(row('Tax rate', roicSrc.tax_rate === undefined ? '—' : `${(roicSrc.tax_rate * 100).toFixed(1)}%`));
       if (roicSrc.tax_rate_source) body.append(row('Tax basis', roicSrc.tax_rate_source));
       if (roicSrc.operating_income_period) body.append(row('Fiscal period', roicSrc.operating_income_period));
@@ -1207,15 +1212,31 @@ function modal(innerHTML, { wide = true } = {}) {
   document.body.appendChild(ov);
 
   const close = () => { document.removeEventListener('keydown', onKey, true); ov.remove(); };
+  /* Escape and a click outside answer CANCEL where there is one. Closing alone
+     would leave the caller waiting for an answer, and the page busy. */
+  const dismiss = () => {
+    const no = box.querySelector('[data-cancel]');
+    if (no) no.click(); else close();
+  };
   const onKey = (e) => {
     if (e.key !== 'Escape') return;
     e.stopPropagation();                 // must not also close the inspector
-    close();
+    dismiss();
   };
   document.addEventListener('keydown', onKey, true);
-  ov.addEventListener('click', (e) => { if (e.target === ov) close(); });
+  ov.addEventListener('click', (e) => { if (e.target === ov) dismiss(); });
   box.querySelector('[data-close]')?.addEventListener('click', close);
   return { ov, box, close };
+}
+
+/* A paid dialog starts the keyboard on CANCEL, so typing on cannot spend. */
+function focusCancel(box) {
+  const no = box.querySelector('[data-cancel]');
+  // :focus-visible ignores a focus set by script after a mouse click, so draw the ring here.
+  no.style.outline = '1px solid var(--accent)';
+  no.style.outlineOffset = '2px';
+  no.addEventListener('blur', () => { no.style.outline = no.style.outlineOffset = ''; }, { once: true });
+  no.focus();
 }
 
 const MODULES = [
@@ -1236,10 +1257,14 @@ function loadSelection() {
   return Object.fromEntries(MODULES.map(m => [m.key, true]));
 }
 
-export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr = null } = {}) {
+export function showCostModal(sym, provider,
+                              { tier = 'owner', guest = null, hr = null, ownKey = false } = {}) {
   return new Promise((resolve) => {
     const isGuest = tier === 'guest';
     const isHr = tier === 'hr';
+    const payer = ownKey ? 'your own key'
+                : isHr || isGuest ? "the owner's key"
+                : 'your provider key, saved on this server';
 
     /* A guest's dive is indivisible.
        The owner picks modules à la carte because they pay per call and can run
@@ -1325,10 +1350,10 @@ export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr 
         ${guestStrip}
         ${hrStrip}
         <p class="hint" style="margin:0 0 12px">${isGuest
-          ? 'Your included dive runs every stage. Quant, chart and P&amp;L are already loaded and always free.'
+          ? `Your included dive runs every stage, on ${payer}. Quant, chart and P&amp;L are already loaded and always free.`
           : provider === 'groq'
-          ? 'Every module here is free on Groq. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free either way.'
-          : 'Each module is a separate call on your own key. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free.'}</p>
+          ? `Every module here is free on Groq and runs on ${payer}. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free either way.`
+          : `Each module is a separate call on ${payer}${isHr ? ', at no charge to you' : ''}. Uncheck anything you do not need — quant, chart and P&amp;L are already loaded and always free.`}</p>
         ${rows}
         ${totalRow}
         <p class="hint" style="margin-top:12px">${escapeHtml(note)}</p>
@@ -1378,7 +1403,7 @@ export function showCostModal(sym, provider, { tier = 'owner', guest = null, hr 
       }
       finish(sel);
     };
-    runBtn.focus();
+    focusCancel(box);
   });
 }
 
@@ -1593,7 +1618,8 @@ export function showConfigModal(authenticated, isOwner, checks, onAction, onPref
           <button class="btn" id="ok-use" type="button">USE KEY</button>
         </div>
         <p class="hint" id="ok-msg" role="status"></p>
-        <p class="hint">Pays for research you run here. Kept in this tab only and never saved,
+        <p class="hint">Pays for research you run here. Your key is held in this browser tab, goes
+          to this server with each request to be passed to the provider, and is not saved,
           so you paste it again after a refresh. Groq is free but cannot search the web;
           Gemini and Perplexity can, and need a funded account.</p>
       </div>` : '';
@@ -1776,7 +1802,7 @@ export function confirmSpend(title, detail, cost) {
     box.querySelector('[data-cancel]').onclick = () => done(false);
     box.querySelector('[data-close]').onclick  = () => done(false);
     box.querySelector('[data-run]').onclick    = () => done(true);
-    box.querySelector('[data-run]').focus();
+    focusCancel(box);
   });
 }
 
@@ -1817,16 +1843,25 @@ const MC_COST_NOTE = {
    only Perplexity on file sees a live Gemini field appear the moment they
    pick BOTH or GEMINI ONLY, and it disappears again back on PERPLEXITY
    ONLY. */
-export function showModelCourtKeys(sym, isOwner, configured) {
+export function showModelCourtKeys(sym, tier, configured) {
   const cfg = configured || {};
+  // api_model_court falls back to the server's keys for these two only.
+  const fallback = tier === 'owner' || tier === 'hr';
+  const whoPays = tier === 'owner'
+    ? 'A provider key already set up on this server is used; otherwise the key you paste here pays.'
+    : tier === 'hr'
+    ? "A provider the owner has set up runs on the owner's key, at no charge to you; otherwise "
+      + 'the key you paste here pays. Either way this counts as one of your research runs.'
+    : 'Your own keys pay for this run.';
   return new Promise((resolve) => {
     let mode = 'both';
     const { box, close } = modal(`
       <div class="mdl-hd"><span>ARGUS://MODEL COURT · ${escapeHtml(sym)}</span><button data-close type="button">✕</button></div>
       <div class="mdl-b">
-        <p class="hint" style="margin:0 0 12px;line-height:1.8">Runs Perplexity and Gemini on
-          your own key(s), then writes one master analysis anchored on the locally computed
-          metrics. A pasted key is never stored — only for this one run. Both providers
+        <p class="hint" style="margin:0 0 12px;line-height:1.8">Runs Perplexity and Gemini,
+          then writes one master analysis anchored on the locally computed metrics.
+          ${escapeHtml(whoPays)} A pasted key goes to this server for this one run, to be
+          passed to the provider, and is not saved. Both providers
           spend real, funded credits — pick one side if you only need that provider's
           brief, though a single side produces no master analysis.</p>
         <div class="fld">
@@ -1865,7 +1900,7 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       const need = provider === 'perplexity' ? mode !== 'gemini' : mode !== 'perplexity';
       if (!need) { fld.hidden = true; return; }
       fld.hidden = false;
-      const isConfigured = isOwner && cfg[provider];
+      const isConfigured = fallback && cfg[provider];
       fld.querySelector('.fld-l').textContent = label;
       input.hidden = !!isConfigured;
       let status = fld.querySelector('.mc-cfg-status');
@@ -1876,7 +1911,8 @@ export function showModelCourtKeys(sym, isOwner, configured) {
           status.style.cssText = 'color:var(--green)';
           fld.appendChild(status);
         }
-        status.textContent = `✓ using your configured ${label.replace(' key', '')} key`;
+        status.textContent = `✓ using ${tier === 'hr' ? "the owner's" : 'your configured'} `
+          + `${label.replace(' key', '')} key`;
       } else if (status) {
         status.remove();
       }
@@ -1902,8 +1938,8 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       // A field the owner already has configured is satisfied by that
       // fallback (server-side, api.py) regardless of what's typed here —
       // it isn't "required" in the sense of needing input from this modal.
-      const needPplx = mode !== 'gemini' && !(isOwner && cfg.perplexity);
-      const needGemini = mode !== 'perplexity' && !(isOwner && cfg.gemini);
+      const needPplx = mode !== 'gemini' && !(fallback && cfg.perplexity);
+      const needGemini = mode !== 'perplexity' && !(fallback && cfg.gemini);
       if ((needPplx && !perplexityKey) || (needGemini && !geminiKey)) {
         const missing = [needPplx && !perplexityKey && 'Perplexity',
                           needGemini && !geminiKey && 'Gemini'].filter(Boolean);
@@ -1912,9 +1948,7 @@ export function showModelCourtKeys(sym, isOwner, configured) {
       }
       done({ perplexityKey, geminiKey, providerMode: mode });
     };
-    const firstInput = [box.querySelector('#mc-pplx'), box.querySelector('#mc-gemini')]
-      .find(el => el && !el.hidden && !el.closest('.fld').hidden);
-    firstInput?.focus();
+    focusCancel(box);
   });
 }
 
@@ -1942,14 +1976,14 @@ function paragraphs(text) {
 
 export function showHrWelcome() {
   return new Promise((resolve) => {
-    const { ov, box } = modal(`
+    const { ov, box, close } = modal(`
       <div class="mdl-hd"><span>${escapeHtml(HR_WELCOME_TITLE)}</span><button data-close type="button">✕</button></div>
       <div class="mdl-b">${paragraphs(HR_WELCOME_BODY)}</div>
       <div class="mdl-f">
         <button class="btn" data-ok type="button">LET'S GO ▸</button>
       </div>`, { wide: false });
     let done = false;
-    const finish = () => { if (done) return; done = true; resolve(); };
+    const finish = () => { if (done) return; done = true; close(); resolve(); };
     box.querySelector('[data-ok]').onclick = finish;
     box.querySelector('[data-close]').onclick = finish;
     ov.addEventListener('click', (e) => { if (e.target === ov) finish(); });
@@ -1968,14 +2002,14 @@ export function showHrFarewell() {
     // offers no quiet dismiss button. Escape and a backdrop click still
     // work (see the function comment above for why they must), but there
     // is no X to casually click past without reading it.
-    const { ov, box } = modal(`
+    const { ov, box, close } = modal(`
       <div class="mdl-hd"><span>${escapeHtml(HR_FAREWELL_TITLE)}</span></div>
       <div class="mdl-b">${paragraphs(HR_FAREWELL_BODY)}</div>
       <div class="mdl-f">
         <button class="btn" data-ok type="button">${escapeHtml(HR_FAREWELL_BUTTON)}</button>
       </div>`, { wide: false });
     let done = false;
-    const finish = () => { if (done) return; done = true; resolve(); };
+    const finish = () => { if (done) return; done = true; close(); resolve(); };
     box.querySelector('[data-ok]').onclick = finish;
     ov.addEventListener('click', (e) => { if (e.target === ov) finish(); });
     document.addEventListener('keydown', function onKey(e) {

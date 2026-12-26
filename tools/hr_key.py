@@ -7,7 +7,7 @@ without starting the server) need this with no import-order dependency on
 either.
 
 The key is deliberately NOT stored anywhere — SQLite already holds only a
-SHA-256 of every session/guest credential, and this goes one step further:
+hash of every session/guest credential, and this goes one step further:
 there is nothing to look up at all. Anyone who can read AGENT_SECRET can
 re-derive the identical hr_ string at any time, and rotating AGENT_SECRET
 changes the derived value on the next call with zero migration — the

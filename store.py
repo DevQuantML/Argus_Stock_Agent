@@ -11,11 +11,12 @@ Design notes:
   * Every query is parameterised — no f-string SQL anywhere in this file.
   * Every ticker write goes through validate_ticker() so a malformed symbol
     cannot reach yfinance or a prompt via the database.
-  * Session tokens are stored as SHA-256 hashes. A database read must not yield
+  * Session tokens are stored only as hashes. A database read must not yield
     a usable credential.
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -89,7 +90,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     guest_key_id INTEGER
 );
 -- Guest keys: time-boxed credentials the operator issues to other people.
--- Only the SHA-256 of the key is stored, same rule as sessions above — a
+-- Only the SHA-256 of the key is stored — a
 -- database read must not yield a usable credential. key_prefix is the first
 -- few characters, kept in the clear purely so the admin list can identify a
 -- row; it is far too short to be guessed back into a key.
@@ -195,6 +196,8 @@ CREATE TABLE IF NOT EXISTS meta (
 # holds from the very first write rather than however long until a sweep
 # next runs.
 RESEARCH_HISTORY_LIMIT = 20
+# And a total for one guest or preview key.
+RESEARCH_TOTAL_LIMIT = 100
 
 _now = lambda: datetime.now(timezone.utc).isoformat()
 
@@ -299,10 +302,10 @@ def _rows(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
 
 
 def _exec(sql: str, args: tuple = ()) -> None:
-    with _lock:
-        c = _connect()
+    # `with conn` commits, or rolls back if the statement fails, so the
+    # connection is ready for the next write.
+    with _lock, _connect() as c:
         c.execute(sql, args)
-        c.commit()
 
 
 @contextmanager
@@ -548,6 +551,13 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _session_hash(token: str) -> str:
+    # Keyed with the owner's password, so changing it signs sessions out.
+    # Read at call time, like everywhere else that uses it.
+    secret = os.getenv("AGENT_SECRET") or ""
+    return hmac.new(secret.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def create_session(tier: str = "owner", guest_key_id: int | None = None,
                    expires_at: datetime | None = None) -> tuple[str, datetime]:
     """Return (raw_token, expires_at). Only the hash is persisted.
@@ -565,7 +575,7 @@ def create_session(tier: str = "owner", guest_key_id: int | None = None,
     expires = expires_at or (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS))
     _exec("INSERT INTO sessions (token_hash, created_at, expires_at, tier, guest_key_id) "
           "VALUES (?,?,?,?,?)",
-          (_hash_token(token), _now(), expires.isoformat(), tier, guest_key_id))
+          (_session_hash(token), _now(), expires.isoformat(), tier, guest_key_id))
     return token, expires
 
 
@@ -590,7 +600,7 @@ def session_info(token: str) -> dict | None:
              FROM sessions s
              LEFT JOIN guest_keys g ON g.id = s.guest_key_id
             WHERE s.token_hash = ?""",
-        (_hash_token(token),),
+        (_session_hash(token),),
     )
     if not rows:
         return None
@@ -632,7 +642,7 @@ def session_info(token: str) -> dict | None:
 
 def destroy_session(token: str) -> None:
     if token:
-        _exec("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+        _exec("DELETE FROM sessions WHERE token_hash = ?", (_session_hash(token),))
 
 
 def purge_expired_sessions() -> None:
@@ -674,7 +684,7 @@ GUEST_MODULES = ("report", "context", "policy", "patterns", "synthesis")
 def create_guest_key(label: str = "", hours: int = GUEST_HOURS) -> tuple[int, str, datetime]:
     """Mint a key. Returns (id, raw_key, expires_at); the raw key is shown once.
 
-    Only the SHA-256 is persisted, the same rule the sessions table follows —
+    Only the SHA-256 is persisted —
     a database read must not yield a usable credential. key_prefix keeps the
     first few characters in the clear so the operator's admin list can identify
     a row; at 6 characters it is far too short to be guessed back into a key.
@@ -783,20 +793,20 @@ def revoke_guest_key(key_id: int) -> bool:
     request; deleting the rows as well means the session does not linger in the
     table waiting for an expiry that no longer matters.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute(
             "UPDATE guest_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             (_now(), key_id),
         )
         c.execute("DELETE FROM sessions WHERE guest_key_id = ?", (key_id,))
-        c.commit()
         return cur.rowcount > 0
 
 
 def revoke_all_guest_access() -> int:
-    """Kill switch. Rotating AGENT_SECRET logs nobody out — sessions are checked
-    before the secret is ever consulted — so this is the real one."""
+    """Kill switch for guests: revokes every key and ends every guest session.
+
+    Changing AGENT_SECRET also signs everyone out, but a guest key that is
+    still valid can be redeemed again. This ends the keys, secret unchanged."""
     with _lock:
         c = _connect()
         cur = c.execute("UPDATE guest_keys SET revoked_at = ? WHERE revoked_at IS NULL", (_now(),))
@@ -818,7 +828,7 @@ def revoke_other_owner_sessions(current_token: str) -> int:
         c = _connect()
         cur = c.execute(
             "DELETE FROM sessions WHERE tier = 'owner' AND token_hash != ?",
-            (_hash_token(current_token),),
+            (_session_hash(current_token),),
         )
         c.commit()
         return cur.rowcount
@@ -1112,22 +1122,18 @@ def refund_run_unit(key_id: int, ticker: str, mode: str, unit: str) -> None:
 
 
 def reset_hr_budget(key_id: int) -> bool:
-    """Admin action: wipe an HR key's run ledger, restoring a full 5 runs.
+    """Admin action: wipe an HR key's run ledger, restoring a full 5 runs, and
+    lift a revocation — reset is the owner choosing to hand the key out again.
 
-    Returns False for anything that is not an 'hr'-role row — this must
-    never be reachable against a real guest's dive ledger by an id mix-up,
-    and key_run_units is a table only HR rows ever write to, so scoping the
-    guard to role='hr' here is what keeps that true even if a caller passes
-    a stray id.
+    Returns False for anything that is not an 'hr'-role row, so an id mix-up
+    can never revive a revoked guest key.
     """
-    with _lock:
-        c = _connect()
-        row = c.execute("SELECT id FROM guest_keys WHERE id = ? AND role = 'hr'",
-                         (key_id,)).fetchone()
-        if row is None:
+    with _lock, _connect() as c:
+        cur = c.execute("UPDATE guest_keys SET revoked_at = NULL WHERE id = ? AND role = 'hr'",
+                        (key_id,))
+        if cur.rowcount == 0:
             return False
         c.execute("DELETE FROM key_run_units WHERE key_id = ?", (key_id,))
-        c.commit()
         return True
 
 
@@ -1160,12 +1166,14 @@ def create_access_request(email: str, email_norm: str, note: str,
     post of the public form, which anyone can fill in with any address, must
     not turn a verified request back into one that mints a guest key.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
+        # Each way in has its own queue and its own limits.
         pending = c.execute(
-            "SELECT COUNT(*) FROM access_requests WHERE status = 'pending'"
+            "SELECT COUNT(*) FROM access_requests WHERE status = 'pending' AND via = ?", (via,)
         ).fetchone()[0]
-        total = c.execute("SELECT COUNT(*) FROM access_requests").fetchone()[0]
+        total = c.execute(
+            "SELECT COUNT(*) FROM access_requests WHERE via = ?", (via,)
+        ).fetchone()[0]
         existing = c.execute(
             "SELECT id FROM access_requests WHERE email_norm = ?", (email_norm,)
         ).fetchone()
@@ -1185,7 +1193,6 @@ def create_access_request(email: str, email_norm: str, note: str,
                  WHERE access_requests.status = 'pending'""",
             (email[:254], email_norm, (note or "")[:280], _now(), via),
         )
-        c.commit()
         return "ok", is_new
 
 
@@ -1206,11 +1213,9 @@ def get_access_request(req_id: int) -> dict | None:
 def decide_access_request(req_id: int, status: str) -> bool:
     if status not in ("approved", "denied"):
         raise ValueError(f"unknown decision: {status!r}")
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute("UPDATE access_requests SET status = ?, decided_at = ? WHERE id = ?",
                         (status, _now(), req_id))
-        c.commit()
         return cur.rowcount > 0
 
 
@@ -1222,15 +1227,22 @@ def reopen_access_request(req_id: int) -> bool:
     pending-only conflict clause, and return the same cheerful response while
     the operator never sees them again.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute(
             "UPDATE access_requests SET status = 'pending', decided_at = NULL "
             "WHERE id = ? AND status = 'denied'",
             (req_id,),
         )
-        c.commit()
         return cur.rowcount > 0
+
+
+def delete_access_request(req_id: int) -> bool:
+    """Remove a request whatever its status; False when there was none."""
+    try:
+        with _lock, _connect() as c:
+            return c.execute("DELETE FROM access_requests WHERE id = ?", (req_id,)).rowcount > 0
+    except OverflowError:       # too large for any row to have it
+        return False
 
 
 # ── Outlook cache ─────────────────────────────────────────────────────────
@@ -1287,8 +1299,7 @@ def save_research_run(ticker: str, mode: str, tier: str,
     list_research_runs()'s use, identically.
     """
     ticker = validate_ticker(ticker)
-    with _lock:
-        conn = _connect()
+    with _lock, _connect() as conn:
         cur = conn.execute(
             "INSERT INTO research_runs (ticker, mode, tier, guest_key_id, payload, created_at) "
             "VALUES (?,?,?,?,?,?)",
@@ -1304,7 +1315,16 @@ def save_research_run(ticker: str, mode: str, tier: str,
                )""",
             (ticker, tier, guest_key_id, RESEARCH_HISTORY_LIMIT),
         )
-        conn.commit()
+        if guest_key_id is not None:
+            conn.execute(
+                """DELETE FROM research_runs WHERE id IN (
+                       SELECT id FROM research_runs
+                       WHERE tier = ? AND guest_key_id = ?
+                       ORDER BY created_at DESC, id DESC
+                       LIMIT -1 OFFSET ?
+                   )""",
+                (tier, guest_key_id, RESEARCH_TOTAL_LIMIT),
+            )
         return new_id
 
 

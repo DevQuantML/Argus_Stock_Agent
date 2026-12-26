@@ -45,6 +45,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from unittest import mock
 import tempfile
 from pathlib import Path
 
@@ -277,6 +278,24 @@ def main():
           env_path.read_text(encoding="utf-8"), before_second_call)
 
     # ── 5. write_env_key — one line changes, everything else is untouched ──
+    section("verify_key_live — one test is one request")
+    import httpx
+    from tools.setup_wizard import verify_key_live
+    for provider in ("perplexity", "groq"):
+        for fault in ("500", "timeout"):
+            waits = []
+
+            def send(_client, request, **_kwargs):
+                waits.append(request.extensions.get("timeout", {}).get("read"))
+                if fault == "timeout":
+                    raise httpx.ReadTimeout("slow", request=request)
+                return httpx.Response(500, request=request, json={"error": {"message": "boom"}})
+
+            with mock.patch.object(httpx.Client, "send", send):
+                ok, _ = verify_key_live(provider, "k" * 40)
+            check(f"{provider}, a {fault}: one request, waited on for two minutes",
+                  (ok, waits), (False, [120]))
+
     section("write_env_key — surgical, idempotent, no collateral edits")
     write_env_key(env_path, "PERPLEXITY_API_KEY", "pplx-" + "c" * 40)
     after_pplx = dotenv_values(env_path)

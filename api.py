@@ -31,15 +31,17 @@ Hardening applied:
 """
 
 import hmac
+import ipaddress
 import logging
 import os
 import re
+import threading
 import time
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 
 # Load .env before anything else
@@ -50,8 +52,9 @@ except ImportError:
     pass  # dotenv optional — fall back to real env vars
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 # ── Postgres backend seam ────────────────────────────────────────────────
 # Chooses the storage backend ONCE, before anything in this process imports
@@ -85,12 +88,13 @@ import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
 from db_power import DatabaseUnavailable
-from tools import google_login
+from tools import fx, google_login
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
 from tools.perplexity_research import (
     _PROVIDER_REASON_TEXT,
+    _SYNTH_CAPS,
     run_demo,
     run_model_court,
     run_perplexity_research,
@@ -215,7 +219,32 @@ app = FastAPI(
     description="Personal institutional-grade research agent with Brent crude framework",
     version="1.0.0",
     lifespan=_lifespan,
+    # No generated API pages: they would list every route to anyone.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
+
+# ── Request values ────────────────────────────────────────────────────────
+
+def _storable(value):
+    """Text without what the databases refuse: NUL, and half a surrogate pair."""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "")
+
+
+# Use for every request-model field whose text can end up stored.
+StoredText = Annotated[str, BeforeValidator(_storable)]
+
+
+@app.exception_handler(RequestValidationError)
+async def _refused_body(request: Request, exc: RequestValidationError):
+    # Unlike FastAPI's own answer, leave the input out: a refused value may be
+    # one that JSON cannot carry.
+    return JSONResponse(status_code=422, content={"detail": [
+        {k: e[k] for k in ("type", "loc", "msg") if k in e} for e in exc.errors()]})
+
 
 @app.exception_handler(DatabaseUnavailable)
 async def _database_waking(_request: Request, exc: DatabaseUnavailable):
@@ -269,6 +298,20 @@ _PAGE_CSP = (
 )
 _API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
+_SAVED_RESEARCH_PATH = re.compile(r"/api/research/[^/]+/history")
+
+
+def _opened_outside_the_page(request: Request) -> bool:
+    """A paid research address opened as a link, image or frame.
+
+    The cost confirmation is in the page, so research starts only from the
+    page's own fetch ("empty"). Scripts and curl send no Sec-Fetch-Dest.
+    """
+    path = request.scope["path"]          # what the router matches
+    return (path.startswith("/api/research/")
+            and not _SAVED_RESEARCH_PATH.fullmatch(path)
+            and request.headers.get("sec-fetch-dest", "empty") != "empty")
+
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -295,10 +338,21 @@ async def add_security_headers(request: Request, call_next):
                     content={"error": "rate limit exceeded"},
                     headers={"Retry-After": str(window)},
                 )
+        elif _opened_outside_the_page(request):
+            response = JSONResponse(status_code=403, content={
+                "error": "Start research from the ARGUS page.", "code": "page_only"})
         else:
             response = await call_next(request)
     else:
         response = await call_next(request)
+
+    # These answers can hold the book, so the browser must not keep a copy.
+    if path.startswith(("/api/", "/auth/")):
+        response.headers["Cache-Control"] = "no-store"
+    # And drop what it kept before, when someone signs out or leaves.
+    if (request.method == "DELETE" and path in ("/api/session", "/api/account")
+            and response.status_code == 200):
+        response.headers["Clear-Site-Data"] = '"cache"'
 
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -320,14 +374,30 @@ async def add_security_headers(request: Request, call_next):
 
 
 # ── Task 3: In-memory rate limiter ────────────────────────────────────────
-# Stores {ip: [timestamp, timestamp, ...]} for a rolling 60-second window.
-# No external packages — plain dict + time.time().
+# Stores {bucket:visitor: [timestamp, ...]} over each bucket's rolling window.
+# No external packages — plain dict + time.time(). The dict's insertion order
+# is the order of last use.
 
 _RATE_LIMIT_MAX      = 20    # requests
 _RATE_LIMIT_WINDOW   = 60    # seconds
-_RATE_LIMIT_IP_CAP   = 500   # max unique IPs tracked — prevents memory exhaustion
-                              # from IP-spoofing / scanner floods
-_rate_limit_store: dict[str, list[float]] = defaultdict(list)
+_RATE_LIMIT_IP_CAP   = 10_000  # keys kept per store, to bound memory
+_rate_limit_store: dict[str, list[float]] = {}
+# Sync routes run in a thread pool, the middleware on the event loop.
+_limiter_lock = threading.Lock()
+
+
+def _recent_hits(store: dict[str, list[float]], key: str,
+                 window: int, now: float) -> list[float]:
+    """The key's timestamps inside `window`, marking it most recently used.
+
+    A full store forgets the key unused for longest, so a new visitor is never
+    turned away. The caller holds _limiter_lock.
+    """
+    hits = store.pop(key, [])          # out and back in: now the newest
+    while len(store) >= _RATE_LIMIT_IP_CAP:
+        del store[next(iter(store))]
+    store[key] = [t for t in hits if t > now - window]
+    return store[key]
 
 
 def _trusted_hops() -> int:
@@ -376,6 +446,21 @@ def _forwarded_value(request: Request, header: str) -> str | None:
     return parts[-hops]
 
 
+def _visitor(address: str) -> str:
+    """What counts as one visitor. One home or phone is given a whole IPv6 /64,
+    so that is one visitor. Anything that is not an address is kept as it is.
+    """
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])   # drop any zone
+    except ValueError:
+        return address
+    if ip.version == 4:
+        return address
+    if ip.ipv4_mapped:
+        return str(ip.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+
+
 def _client_ip(request: Request) -> str:
     """Identify the caller for rate-limiting purposes.
 
@@ -386,12 +471,12 @@ def _client_ip(request: Request) -> str:
     """
     fwd = _forwarded_value(request, "X-Forwarded-For")
     if fwd:
-        return fwd[:64]
-    return request.client.host if request.client else "unknown"
+        return _visitor(fwd[:64])
+    return _socket_ip(request)
 
 
 def _socket_ip(request: Request) -> str:
-    """The raw TCP peer, ignoring every forwarded header.
+    """The raw TCP peer (as _visitor() counts it), ignoring every forwarded header.
 
     Cannot be spoofed by a client at any distance, because it is the address
     packets actually came from. Behind a proxy this collapses to the proxy's
@@ -399,7 +484,7 @@ def _socket_ip(request: Request) -> str:
     right as a backstop on failed authentication: even a caller who fabricates
     a perfect X-Forwarded-For chain still shares one bucket here.
     """
-    return request.client.host if request.client else "unknown"
+    return _visitor(request.client.host) if request.client else "unknown"
 
 
 def _is_https(request: Request) -> bool:
@@ -423,7 +508,6 @@ def _check_rate_limit(ip: str, bucket: str = "auth",
                       window: int = _RATE_LIMIT_WINDOW) -> bool:
     """
     Returns True if the request should be allowed, False if rate-limited.
-    Prunes stale timestamps on every call (O(n) but trivial at this scale).
 
     `bucket` namespaces the key, so different classes of route meter
     independently. That independence is the point: the middleware meters every
@@ -432,39 +516,15 @@ def _check_rate_limit(ip: str, bucket: str = "auth",
     that was actually sized for it. With separate buckets the effective limit is
     simply the tighter of the two, which is the intended behaviour.
 
-    Memory cap: once the store holds _RATE_LIMIT_IP_CAP unique keys, new unseen
-    keys are rejected until old entries are pruned. This prevents an attacker
-    from exhausting memory by sending requests from millions of spoofed IPs.
+    A refused request still counts as use, so a visitor who keeps asking is
+    not forgotten and let back in.
     """
-    key = f"{bucket}:{ip}"
     now = time.time()
-    cutoff = now - window
-
-    # Prune this key's stale timestamps
-    _rate_limit_store[key] = [t for t in _rate_limit_store[key] if t > cutoff]
-
-    # If this is a new key and we're at the cap, do a global prune first
-    if key not in _rate_limit_store or not _rate_limit_store[key]:
-        if len(_rate_limit_store) >= _RATE_LIMIT_IP_CAP:
-            # Remove all keys whose windows have fully expired
-            expired = [
-                k for k, v in _rate_limit_store.items()
-                if not v or all(t <= cutoff for t in v)
-            ]
-            for k in expired:
-                del _rate_limit_store[k]
-            # If still at cap after pruning, reject the new key
-            if len(_rate_limit_store) >= _RATE_LIMIT_IP_CAP:
-                logger.warning(
-                    "rate_limit: store at capacity (%d), rejecting new key %s",
-                    _RATE_LIMIT_IP_CAP, key,
-                )
-                return False
-
-    if len(_rate_limit_store[key]) >= limit:
-        return False
-
-    _rate_limit_store[key].append(now)
+    with _limiter_lock:
+        hits = _recent_hits(_rate_limit_store, f"{bucket}:{ip}", window, now)
+        if len(hits) >= limit:
+            return False
+        hits.append(now)
     return True
 
 
@@ -489,10 +549,9 @@ _PATH_BUDGETS: tuple[tuple[str, str, int, int], ...] = (
     ("/api/news",       "market", 30, 60),
     ("/api/earnings",   "market", 30, 60),
     # A public form that writes to disk needs a far tighter bound than the
-    # default 60/min. The hour-long window means these bucket keys live an hour
-    # in _rate_limit_store, so a wide flood can fill the 500-key cap and start
-    # fail-closing new IPs — acceptable here, and the persistent caps in
-    # store.create_access_request() are the defence that survives a restart.
+    # default 60/min. A full _rate_limit_store can forget a count before its
+    # hour is up; the persistent caps in store.create_access_request() are the
+    # defence that holds regardless, and survives a restart.
     ("/api/access-request", "signup", 5, 3600),
     # Anonymous and opt-in (ALLOW_BYOK_VISITORS) — no session, no owner
     # entitlement standing behind it. The AI spend is the visitor's own, but
@@ -550,7 +609,7 @@ def _budget_for(path: str) -> tuple[str, int, int] | None:
 _AUTH_FAIL_MAX        = 10     # failed unlocks per visitor ...
 _AUTH_FAIL_MAX_SHARED = 100    # ... and per socket peer ...
 _AUTH_FAIL_WINDOW     = 900    # ... in 15 minutes
-_auth_fail_store: dict[str, list[float]] = defaultdict(list)
+_auth_fail_store: dict[str, list[float]] = {}
 
 
 def _auth_fail_buckets(request: Request) -> tuple[tuple[str, int], ...]:
@@ -561,21 +620,25 @@ def _auth_fail_buckets(request: Request) -> tuple[tuple[str, int], ...]:
 def _auth_failures_exceeded(request: Request) -> bool:
     """True when this visitor, or everyone at this socket peer together, has
     burned through the failed-unlock budget."""
-    cutoff = time.time() - _AUTH_FAIL_WINDOW
-    return any(sum(t > cutoff for t in _auth_fail_store.get(key, ())) >= limit
-               for key, limit in _auth_fail_buckets(request))
+    now = time.time()
+    exceeded = False
+    # Locked, because _recent_hits takes a key out before putting it back.
+    with _limiter_lock:
+        for key, limit in _auth_fail_buckets(request):
+            # Asking counts as use, so a locked-out visitor is not forgotten.
+            # Only keys already there: a check alone stores nothing.
+            if key in _auth_fail_store:
+                hits = _recent_hits(_auth_fail_store, key, _AUTH_FAIL_WINDOW, now)
+                exceeded = exceeded or len(hits) >= limit
+    return exceeded
 
 
 def _record_auth_failure(request: Request) -> None:
-    """Count one failed unlock, pruning the store so it cannot grow unbounded."""
+    """Count one failed unlock."""
     now = time.time()
-    cutoff = now - _AUTH_FAIL_WINDOW
-    if len(_auth_fail_store) >= _RATE_LIMIT_IP_CAP:
-        for k in [k for k, v in _auth_fail_store.items()
-                  if not v or all(t <= cutoff for t in v)]:
-            del _auth_fail_store[k]
-    for key, _limit in _auth_fail_buckets(request):
-        _auth_fail_store[key] = [t for t in _auth_fail_store[key] if t > cutoff] + [now]
+    with _limiter_lock:
+        for key, _limit in _auth_fail_buckets(request):
+            _recent_hits(_auth_fail_store, key, _AUTH_FAIL_WINDOW, now).append(now)
 
 
 # ── Task 3: API key auth dependency ───────────────────────────────────────
@@ -1198,6 +1261,34 @@ def api_demo(ticker: str):
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
+def _book_totals(priced: dict[str, tuple[float, float, str | None]],
+                 cost_name: str) -> tuple[dict[str, tuple[float, float]], dict]:
+    """Add up holdings given as {ticker: (cost, value, currency it is quoted in)}.
+
+    Returns the (cost, value) each one adds, in the currency of the total, and
+    the totals. A holding that cannot be converted is in neither: `left_out`
+    names it.
+    """
+    currency, factors = fx.one_currency(ccy for _, _, ccy in priced.values())
+    counted = {t: (cost * factors[ccy], value * factors[ccy])
+               for t, (cost, value, ccy) in priced.items() if ccy in factors}
+    cost  = sum(c for c, _ in counted.values())
+    value = sum(v for _, v in counted.values())
+
+    def figure(amount: float) -> float | None:
+        return round(amount, 2) if counted else None     # nothing counted is not zero
+
+    return counted, {
+        cost_name:            figure(cost),
+        "market_value":       figure(value),
+        "unrealized_pnl":     figure(value - cost),
+        "unrealized_pnl_pct": round(((value - cost) / cost) * 100, 2) if cost else None,
+        "currency":  currency,
+        "converted": any(fx.main_unit(None, priced[t][2])[1] != currency for t in counted),
+        "left_out":  [t for t in priced if t not in counted],
+    }
+
+
 @app.get("/api/portfolio")
 def api_portfolio(ctx: AuthCtx = Depends(require_session)):
     """
@@ -1226,9 +1317,7 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
         with ThreadPoolExecutor(max_workers=8) as pool:
             fetched = dict(zip(tickers, pool.map(_fetch, tickers)))
 
-        positions = []
-        cost_basis = 0.0
-        market_value = 0.0
+        positions, priced = [], {}
 
         for ticker in tickers:
             data = fetched.get(ticker) or {"ticker": ticker, "error": "fetch failed"}
@@ -1241,7 +1330,7 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
                 "name":     data.get("name", ticker),
                 "sector":   cfg.get("sector"),
                 "price":    data.get("price"),
-                "currency": data.get("currency", "USD"),
+                "currency": data.get("currency"),  # null if unknown: never assume dollars
                 "pct_from_52w_high": data.get("pct_from_52w_high"),
                 "analyst_target":    data.get("analyst_target"),
                 "my_position":       add_book_context(data, book, {}).get("my_position"),
@@ -1254,16 +1343,9 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
             shares = cfg.get("shares")
             avg    = cfg.get("avg_cost")
             if price is not None and shares is not None and avg is not None:
-                cost_basis   += shares * avg
-                market_value += shares * price
+                priced[ticker] = (shares * avg, shares * price, data.get("currency"))
 
-        pnl = market_value - cost_basis
-        totals = {
-            "cost_basis":         round(cost_basis, 2),
-            "market_value":       round(market_value, 2),
-            "unrealized_pnl":     round(pnl, 2),
-            "unrealized_pnl_pct": round((pnl / cost_basis) * 100, 2) if cost_basis else None,
-        }
+        _, totals = _book_totals(priced, "cost_basis")
 
         try:
             brent = get_brent_signal()
@@ -1312,6 +1394,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
         result = run_perplexity_research(ticker, question)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            return result   # nothing worth keeping
         # Best-effort: a history-save failure must never turn a successful
         # research call into a 500 for the caller.
         try:
@@ -1334,13 +1418,13 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
 class SynthesisBody(BaseModel):
     """Module outputs posted back for the final stitched verdict.
 
-    Capped here as a request-size guard; run_synthesis truncates again per
-    module before building the prompt.
+    Capped here as a request-size guard; the routes cut each one to
+    _SYNTH_CAPS as they fence it.
     """
-    report:   str = Field(default="", max_length=24000)
-    context:  str = Field(default="", max_length=24000)
-    policy:   str = Field(default="", max_length=24000)
-    patterns: str = Field(default="", max_length=24000)
+    report:   StoredText = Field(default="", max_length=24000)
+    context:  StoredText = Field(default="", max_length=24000)
+    policy:   StoredText = Field(default="", max_length=24000)
+    patterns: StoredText = Field(default="", max_length=24000)
 
 
 def _validated_ticker(ticker: str):
@@ -1480,12 +1564,14 @@ def _module_response(ticker: str, module: str, question: str = None,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, module) if ctx else None
-    if gate is not None:
-        return gate
-
     try:
-        result = run_research_module(ticker.upper(), module, question)
+        # The book first: if it cannot be read, no stage has been claimed yet.
+        holdings = _holdings(_book(ctx)) if ctx else None
+        gate = _budget_gate(ctx, sym, module) if ctx else None
+        if gate is not None:
+            return gate
+
+        result = run_research_module(ticker.upper(), module, question, book=holdings)
         # Refund BEFORE the shape check. The no-provider failure returns its
         # ticker alongside the error, so gating the refund on "ticker" not in
         # result skipped the one case the refund was written for and charged a
@@ -1501,25 +1587,29 @@ def _module_response(ticker: str, module: str, question: str = None,
                 content={"error": result["error"], "code": "provider_unavailable"},
             )
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_research_%s: error (type=%s): %s", module, type(exc).__name__, exc)
         _refund_if_free(ctx, sym, module, None)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
-def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None) -> None:
+def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None,
+                    mode: str = "staged") -> None:
     """Return a non-owner caller's stage only when the failure provably cost
     nothing.
 
-    _get_provider() raises before any network call when no provider key is
-    configured, so that specific failure spent $0 and charging a stage for it
-    would be taking an allowance for nothing. Every other failure keeps the
-    stage: the call may already have been billed upstream, and refunding on a
-    mid-flight timeout would hand out unlimited retries of a paid operation.
+    That is what `cost_incurred: False` says: no provider was asked (no price
+    for the ticker, no key configured), or the provider refused before doing
+    any work. Charging a stage for that would be taking an allowance for
+    nothing. Every other failure keeps the stage: the call may already have
+    been billed upstream, and refunding on a mid-flight timeout would hand out
+    unlimited retries of a paid operation.
 
-    `ticker` is only needed for the HR path — an HR run-unit is keyed on
-    (ticker, mode, unit), unlike a guest stage, which is keyed on module alone
-    within its one already-bound ticker.
+    `ticker` and `mode` are only needed for the HR path — an HR run-unit is
+    keyed on (ticker, mode, unit), unlike a guest stage, which is keyed on
+    module alone within its one already-bound ticker.
     """
     if ctx is None or ctx.is_owner:
         return
@@ -1534,7 +1624,7 @@ def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict 
         logger.info("refunding %s stage %s (reason=%s, nothing was billed)",
                     ctx.role, module, (result or {}).get("reason"))
         if ctx.is_hr:
-            store.refund_run_unit(ctx.guest_key_id, ticker, "staged", module)
+            store.refund_run_unit(ctx.guest_key_id, ticker, mode, module)
         elif ctx.is_guest:
             store.refund_guest_unit(ctx.guest_key_id, module)
 
@@ -1572,10 +1662,6 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, "synthesis")
-    if gate is not None:
-        return gate
-
     # Fence the posted module text before it reaches a prompt.
     #
     # _synthesis_prompt() interpolates these four fields raw, and run_synthesis
@@ -1590,12 +1676,18 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     # Applied for every tier, not just guests: it costs the operator nothing and
     # a guard that only runs for some callers is a guard waiting to be bypassed.
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 
     try:
-        result = run_synthesis(ticker.upper(), fenced)
+        # The book first, as in _module_response().
+        holdings = _holdings(_book(ctx))
+        gate = _budget_gate(ctx, sym, "synthesis")
+        if gate is not None:
+            return gate
+
+        result = run_synthesis(ticker.upper(), fenced, book=holdings)
         if "error" in result:
             _refund_if_free(ctx, sym, "synthesis", result)
             return JSONResponse(
@@ -1859,7 +1951,7 @@ def api_byok_synthesis(
         return bad
 
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 
@@ -1957,6 +2049,10 @@ def api_model_court(
     if bad is not None:
         return bad
 
+    # The preview key may run on the owner's accounts, but not hear about them.
+    not_callers = tuple(name for name, key in (("perplexity", x_perplexity_key),
+                                               ("gemini", x_gemini_key))
+                        if ctx.is_hr and not key)
     if ctx.is_owner or ctx.is_hr:
         if not x_perplexity_key and provider_mode in ("both", "perplexity"):
             x_perplexity_key = os.getenv("PERPLEXITY_API_KEY") or x_perplexity_key
@@ -1990,9 +2086,15 @@ def api_model_court(
 
     try:
         result = run_model_court(ticker, question, x_perplexity_key, x_gemini_key,
-                                  provider_mode=provider_mode)
+                                  provider_mode=provider_mode, not_callers=not_callers)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            # No side worked, so there is nothing to keep. Only the preview key
+            # was charged a run for this, so only it can get one back.
+            if ctx.is_hr:
+                _refund_if_free(ctx, sym, "court", result, mode="court")
+            return result
         # Best-effort: a history-save failure must never turn a completed (and
         # possibly billed) comparison into an error response.
         try:
@@ -2057,19 +2159,19 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
         # An HR key that has already burned all 5 runs, or that the owner
         # revoked from the admin panel, must not mint a fresh session — the
         # farewell at run 5 is supposed to be the end of the visit, not a
-        # speed bump a page refresh clears. Same 401 code either way,
-        # deliberately: the caller already holds the key, so naming which of
-        # the two it hit costs nothing (unlike the guest branch's "expired
-        # vs unauthorized" distinction, which protects against a guesser who
-        # does NOT yet hold a key).
+        # speed bump a page refresh clears. Same 401 code either way (the
+        # frontend shows the message), but the message names which it was:
+        # the caller already holds the key, so that costs nothing.
         if usage["revoked"] or usage["exhausted"]:
             _record_auth_failure(request)
             logger.warning("api_session_create: rejected spent/revoked HR key from IP %s",
                            client_ip)
             return JSONResponse(
                 status_code=401,
-                content={"error": "your five preview research runs are used — thank you "
-                                   "for taking a look", "code": "hr_spent", "detail": usage},
+                content={"error": "this preview key has been revoked" if usage["revoked"]
+                                  else "your five preview research runs are used — thank you "
+                                       "for taking a look",
+                         "code": "hr_spent", "detail": usage},
             )
         key_expires = datetime.fromisoformat(row["expires_at"])
         token, expires = store.create_session("guest", row["id"], expires_at=key_expires)
@@ -2234,6 +2336,7 @@ def auth_google_callback(request: Request, background_tasks: BackgroundTasks,
         return _signin_ended("unavailable")
     try:
         who = google_login.finish(code, state, request.cookies.get(_FLOW_COOKIE, ""))
+        who = who._replace(email=_storable(who.email), name=_storable(who.name))
         outcome, user_id = accounts.admit(who.sub, who.email, who.name, open_to_all=_accounts_open())
         if outcome == "pending":
             filed, is_new = store.create_access_request(who.email, who.email.lower(), "", via="google")
@@ -2321,8 +2424,8 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class AccessRequestBody(BaseModel):
-    email: str = Field(default="", max_length=254)
-    note:  str = Field(default="", max_length=280)
+    email: StoredText = Field(default="", max_length=254)
+    note:  StoredText = Field(default="", max_length=280)
 
 
 @app.post("/api/access-request")
@@ -2530,6 +2633,21 @@ def api_admin_reopen(req_id: int):
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
+@app.delete("/api/admin/access-requests/{req_id}", dependencies=[Depends(require_owner)])
+def api_admin_delete_request(req_id: int):
+    """Remove a request for good. No key, account or session changes, and the
+    address can ask again."""
+    try:
+        if not store.delete_access_request(req_id):
+            return JSONResponse(status_code=404, content={"error": "no such request"})
+        return {"ok": True}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
+    except Exception as exc:
+        logger.debug("api_admin_delete_request: error (type=%s): %s", type(exc).__name__, exc)
+        return JSONResponse(status_code=500, content={"error": "internal server error"})
+
+
 @app.get("/api/admin/accounts", dependencies=[Depends(require_owner)])
 def api_admin_accounts():
     """People with an account. Never what is in it."""
@@ -2614,10 +2732,10 @@ def api_admin_hr_key():
 
 @app.post("/api/admin/hr-key/reset", dependencies=[Depends(require_owner)])
 def api_admin_hr_key_reset():
-    """Restore a full 5 runs — the operator's 'give them more' button,
-    alongside rotating AGENT_SECRET itself (which mints an entirely
-    different key with its own fresh budget). A no-op (not a 404) when the
-    key has never been redeemed: there is nothing to reset, but that is not
+    """Restore a full 5 runs, and lift a revocation — the operator's 'give them
+    more' button, alongside rotating AGENT_SECRET itself (which mints an
+    entirely different key with its own fresh budget). A no-op (not a 404) when
+    the key has never been redeemed: there is nothing to reset, but that is not
     an error the owner needs to see.
     """
     try:
@@ -2642,10 +2760,9 @@ def api_admin_hr_key_reset():
 def api_admin_revoke_all():
     """Kill switch for every guest at once.
 
-    Worth knowing why this exists: rotating AGENT_SECRET does NOT log anyone
-    out. Sessions are validated from the cookie before the secret is consulted,
-    so a rotated secret leaves every existing session — owner and guest — alive.
-    This is the actual revocation path.
+    Changing AGENT_SECRET signs out everyone who used it or a guest key, but
+    a guest key that is still valid can be redeemed again. This signs guests
+    out without changing the secret, and kills the keys too.
     """
     try:
         return {"ok": True, "revoked": store.revoke_all_guest_access()}
@@ -2682,11 +2799,11 @@ def api_admin_revoke_owner(request: Request):
 # ── Profile ────────────────────────────────────────────────────────────────
 
 class ProfileBody(BaseModel):
-    name:       str = Field(default="", max_length=60)
-    experience: str = Field(default="", max_length=20)
-    risk:       str = Field(default="", max_length=20)
-    horizon:    str = Field(default="", max_length=20)
-    sectors:    list[str] = Field(default_factory=list, max_length=12)
+    name:       StoredText = Field(default="", max_length=60)
+    experience: StoredText = Field(default="", max_length=20)
+    risk:       StoredText = Field(default="", max_length=20)
+    horizon:    StoredText = Field(default="", max_length=20)
+    sectors:    list[StoredText] = Field(default_factory=list, max_length=12)
 
 
 @app.get("/api/profile")
@@ -2708,21 +2825,32 @@ def api_profile_save(body: ProfileBody, ctx: AuthCtx = Depends(require_writer)):
 
 # ── Positions & watchlist CRUD ─────────────────────────────────────────────
 
+# Far above any real holding, and small enough that the sums made from them
+# stay ordinary numbers.
+_MAX_SHARES = 1e12
+_MAX_PRICE = 1e9
+
+
+def _within(limit: float):
+    """An optional finite number no larger than `limit`, whatever its sign."""
+    return Field(default=None, ge=-limit, le=limit, allow_inf_nan=False)
+
+
 class PositionBody(BaseModel):
-    ticker:    str = Field(max_length=16)
-    shares:    float | None = None
-    avg_cost:  float | None = None
-    buy_date:  str | None = Field(default=None, max_length=10)
-    stop_loss: float | None = None
-    trim_at:   float | None = None
-    thesis:    str = Field(default="", max_length=2000)
-    sector:    str = Field(default="", max_length=80)
+    ticker:    StoredText = Field(max_length=16)
+    shares:    float | None = _within(_MAX_SHARES)
+    avg_cost:  float | None = _within(_MAX_PRICE)
+    buy_date:  StoredText | None = Field(default=None, max_length=10)
+    stop_loss: float | None = _within(_MAX_PRICE)
+    trim_at:   float | None = _within(_MAX_PRICE)
+    thesis:    StoredText = Field(default="", max_length=2000)
+    sector:    StoredText = Field(default="", max_length=80)
 
 
 class WatchBody(BaseModel):
-    ticker: str = Field(max_length=16)
-    note:   str = Field(default="", max_length=500)
-    sector: str = Field(default="", max_length=80)
+    ticker: StoredText = Field(max_length=16)
+    note:   StoredText = Field(default="", max_length=500)
+    sector: StoredText = Field(default="", max_length=80)
 
 
 @app.get("/api/positions")
@@ -2792,7 +2920,7 @@ def api_watchlist_delete(ticker: str, ctx: AuthCtx = Depends(require_writer)):
 
 class ProviderKeyBody(BaseModel):
     provider: str = Field(max_length=16)
-    key: str = Field(default="", max_length=512)
+    key: StoredText = Field(default="", max_length=512)
 
 
 @app.post("/api/settings/provider-key", dependencies=[Depends(require_owner)])
@@ -2879,12 +3007,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
         with ThreadPoolExecutor(max_workers=8) as pool:
             fetched = dict(zip(tickers, pool.map(_fetch, tickers)))
 
-        rows, invested, value, flows, undated = [], 0.0, 0.0, [], []
-        # Tracked separately: XIRR's closing flow must cover exactly the
-        # positions whose buys are in the flow list. Pairing one position's
-        # cost with the whole book's value produces a wildly inflated rate.
-        dated_value = 0.0
-
+        rows, priced = [], {}
         for t in tickers:
             cfg   = book[t]
             data  = fetched.get(t) or {}
@@ -2892,41 +3015,48 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
             sh    = cfg.get("shares")
             avg   = cfg.get("avg_cost")
             if price is None or sh is None or avg is None:
-                rows.append({"ticker": t, "error": "no price"})
+                rows.append({"ticker": t, "error": "no price", "currency": None})
                 continue
 
             cost, mkt = sh * avg, sh * price
-            invested += cost
-            value    += mkt
-
-            bd = store.parse_buy_date(cfg.get("buy_date"))
-            if bd:
-                flows.append((bd, -cost))
-                dated_value += mkt
-            else:
-                undated.append(t)
-
+            priced[t] = (cost, mkt, data.get("currency"))
             rows.append({
                 "ticker": t, "name": data.get("name", t), "sector": cfg.get("sector"),
                 "shares": sh, "avg_cost": avg, "price": price,
-                "currency": data.get("currency", "USD"), "buy_date": cfg.get("buy_date"),
+                "currency": data.get("currency"), "buy_date": cfg.get("buy_date"),
                 "cost_basis": round(cost, 2), "market_value": round(mkt, 2),
                 "pnl": round(mkt - cost, 2),
                 "pnl_pct": round(((mkt - cost) / cost) * 100, 2) if cost else None,
             })
 
-        for r in rows:
-            if "market_value" in r:
-                r["weight_pct"] = round((r["market_value"] / value) * 100, 2) if value else None
-                r["contribution_pct"] = round((r["pnl"] / invested) * 100, 2) if invested else None
+        counted, totals = _book_totals(priced, "invested")
+        invested = sum(cost for cost, _ in counted.values())
+        value    = sum(mkt for _, mkt in counted.values())
 
-        pnl = value - invested
-        totals = {
-            "invested":     round(invested, 2),
-            "market_value": round(value, 2),
-            "unrealized_pnl": round(pnl, 2),
-            "unrealized_pnl_pct": round((pnl / invested) * 100, 2) if invested else None,
-        }
+        flows, undated = [], []
+        # Tracked separately: XIRR's closing flow must cover exactly the
+        # positions whose buys are in the flow list. Pairing one position's
+        # cost with the whole book's value produces a wildly inflated rate.
+        dated_value = 0.0
+
+        for r in rows:
+            if r["ticker"] not in priced:
+                continue
+            r["weight_pct"] = r["contribution_pct"] = None
+            if r["ticker"] not in counted:
+                continue
+            cost, mkt = counted[r["ticker"]]
+            if value:
+                r["weight_pct"] = round((mkt / value) * 100, 2)
+            if invested:
+                r["contribution_pct"] = round(((mkt - cost) / invested) * 100, 2)
+
+            bd = store.parse_buy_date(r["buy_date"])
+            if bd:
+                flows.append((bd, -cost))
+                dated_value += mkt
+            else:
+                undated.append(r["ticker"])
 
         rate, note = None, None
         if flows:
@@ -2941,8 +3071,10 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
                 note = (f"Covers {covered} of {covered + len(undated)} holdings. "
                         f"No buy date for {', '.join(undated)} — add dates in Profile "
                         f"for a whole-portfolio figure.")
-        else:
+        elif undated:
             note = "Not computable — no buy dates recorded. Add them in Profile."
+        else:
+            note = "Not computable — none of the holdings is in the totals."
 
         return {"positions": rows, "totals": totals, "xirr": rate, "xirr_note": note,
                 "undated": undated, "timestamp": datetime.now().isoformat()}
@@ -2975,7 +3107,7 @@ def api_outlook_run(ctx: AuthCtx = Depends(require_owner)):
             brent = {"error": "brent feed unavailable"}
 
         result = run_portfolio_outlook(book, brent)
-        if "error" in result and "outlook" not in result:
+        if "error" in result:
             return result
         store.save_outlook(result)
         return {"outlook": _book(ctx).outlook()}

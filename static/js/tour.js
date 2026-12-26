@@ -81,7 +81,7 @@ function lastStepCopy(tier) {
     case 'owner':
       return { title: 'COST CONTROL',
                body: 'Free tools cost nothing, ever. Paid AI research is gated by this chip '
-                   + 'and always shows a dollar estimate for your confirmation first.' };
+                   + 'and always asks for your confirmation first.' };
     case 'user':
       return { title: 'YOUR ACCOUNT',
                body: 'Your holdings, watchlist and saved research are private to you — edit '

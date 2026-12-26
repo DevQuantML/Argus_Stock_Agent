@@ -73,6 +73,9 @@ def main():
     google(api, accounts, store)
     separation(api, accounts, store)
     account_routes(api, accounts, store)
+    queues(api, store)
+    unstorable(api, store)
+    limits(api, store)
 
 
 def approve(store, email):
@@ -579,6 +582,12 @@ def account_routes(api, accounts, store):
     check("...and lets them in", sign_in(dora, fake, "g-dora", "dora@example.com").headers["location"], "/")
 
     sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
+    os.environ["AGENT_SECRET"] = "another-harness-secret"
+    try:
+        check("a customer stays signed in when AGENT_SECRET changes",
+              ann.get("/api/positions").status_code, 200)
+    finally:
+        os.environ["AGENT_SECRET"] = "harness-only-secret"
     ann.delete("/api/session")
     check("signing out ends the session", ann.get("/api/session").json()["authenticated"], False)
     sign_in(ann, fake, "g-carl", "carl@example.com", "Carl")
@@ -589,6 +598,155 @@ def account_routes(api, accounts, store):
     check("...and is gone from the list",
           "carl@example.com" in [a["email"] for a in owner.get("/api/admin/accounts").json()["accounts"]], False)
     check("...without touching anyone else", bob.get("/api/positions").json(), bobs)
+
+
+def queues(api, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("8. the request form and Google sign-up have separate queues")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+
+    def empty():
+        with store.txn() as run:
+            run("DELETE FROM access_requests")
+
+    def form(who):
+        api._rate_limit_store.clear()
+        return TestClient(api.app).post("/api/access-request",
+                                        json={"email": f"{who}@q.example"}).status_code
+
+    def google(who):
+        r = sign_in(TestClient(api.app), fake, f"g-{who}", f"{who}@q.example")
+        return r.headers["location"]
+
+    real = store._MAX_PENDING
+    store._MAX_PENDING = 2
+    try:
+        empty()
+        check("the form queue fills and closes", [form(f"f{i}") for i in range(3)], [200, 200, 503])
+        check("...and Google sign-up stays open", google("late"), "/?signin=pending")
+        empty()
+        check("the Google queue fills and closes", [google(f"q{i}") for i in range(3)],
+              ["/?signin=pending", "/?signin=pending", "/?signin=closed"])
+        check("...and the form stays open", form("someone"), 200)
+    finally:
+        store._MAX_PENDING = real
+        empty()
+
+
+def unstorable(api, store):
+    import accounts
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("9. values that cannot be stored")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    approve(store, "val@example.com")
+    val = TestClient(api.app, raise_server_exceptions=False)
+    sign_in(val, fake, "g-val", "val@example.com", "Val")
+    anyone = TestClient(api.app, raise_server_exceptions=False)
+
+    def post(client, path, raw):
+        api._rate_limit_store.clear()
+        return client.post(path, content=raw, headers={"Content-Type": "application/json"})
+
+    for name, number in (("NaN", "NaN"), ("Infinity", "Infinity"), ("-Infinity", "-Infinity"),
+                         ("an overflowing number", "1e999"), ('the text "nan"', '"nan"')):
+        for field in ("shares", "avg_cost", "stop_loss", "trim_at"):
+            r = post(val, "/api/positions", '{"ticker":"ZZZ","%s":%s}' % (field, number))
+            check(f"{name} in {field} is refused", r.status_code, 422)
+    r = val.get("/api/positions")
+    check("...and nothing was stored",
+          (r.status_code, r.status_code == 200 and "ZZZ" in r.json()["positions"]), (200, False))
+    val.delete("/api/positions/ZZZ")
+
+    bad = r"a\u0000b\ud800c"       # NUL and half a surrogate pair, as JSON escapes
+    r = post(val, "/api/positions",
+             '{"ticker":"BA\\u0000D","shares":1,"thesis":"%s","sector":"%s"}' % (bad, bad))
+    check("a holding with unstorable characters saves", r.status_code, 200)
+    held = val.get("/api/positions").json()["positions"].get("BAD", {})
+    check("...with them removed", (held.get("thesis"), held.get("sector")), ("abc", "abc"))
+    r = post(val, "/api/watchlist", '{"ticker":"WAT\\ud800","note":"%s","sector":"%s"}' % (bad, bad))
+    check("a watchlist entry with them saves", r.status_code, 200)
+    w = val.get("/api/watchlist").json()["watchlist"].get("WAT", {})
+    check("...with them removed", (w.get("note"), w.get("sector")), ("abc", "abc"))
+    r = post(val, "/api/profile", '{"name":"%s","sectors":["%s"],"risk":"balan\\u0000ced"}' % (bad, bad))
+    check("a profile with them saves", r.status_code, 200)
+    p = val.get("/api/profile").json()["profile"] or {}
+    check("...with them removed", (p.get("name"), p.get("sectors"), p.get("risk")),
+          ("abc", ["abc"], "balanced"))
+    r = post(anyone, "/api/access-request",
+             '{"email":"nu\\u0000l\\ud800@q.example","note":"%s"}' % bad)
+    check("the public form with them succeeds", r.status_code, 200)
+    check("...and stores the cleaned text",
+          [(x["email"], x["note"]) for x in store.list_access_requests()
+           if x["email_norm"] == "nul@q.example"], [("nul@q.example", "abc")])
+    try:
+        body = api.SynthesisBody(report="a\x00b\ud800c", context="\x00", policy="\udfff",
+                                 patterns="ok")
+        got = (body.report, body.context, body.policy, body.patterns)
+    except ValueError as exc:
+        got = type(exc).__name__
+    check("synthesis text is cleaned too", got, ("abc", "", "", "ok"))
+    r = post(anyone, "/api/access-request", '{"note":"\\ud800","email":5}')
+    check("a refused body holding them is still answered", r.status_code, 422)
+
+    odd = TestClient(api.app, raise_server_exceptions=False)
+    name, email = "O\x00d\ud800d", "od\x00d\ud800@q.example"
+    r = sign_in(odd, fake, "g-odd", email, name)
+    check("a Google address with them waits for approval", r.headers["location"], "/?signin=pending")
+    row = next((x for x in store.list_access_requests() if x["email_norm"] == "odd@q.example"), None)
+    check("...and is stored without them", row and row["email"], "odd@q.example")
+    store.decide_access_request(row["id"] if row else 0, "approved")
+    r = sign_in(odd, fake, "g-odd", email, name)
+    me = odd.get("/api/session").json()
+    check("...then signs in", (r.headers["location"], me.get("authenticated")), ("/", True))
+    check("...under the cleaned name and address",
+          [(a["name"], a["email"]) for a in accounts.list_accounts() if a["email"] == "odd@q.example"],
+          [("Odd", "odd@q.example")])
+
+    owner = TestClient(api.app, headers={"X-Agent-Key": "harness-only-secret"})
+    r = owner.delete(f"/api/admin/access-requests/{row['id'] if row else 0}")
+    check("deleting a customer's request leaves their account and session",
+          (r.status_code, odd.get("/api/session").json().get("authenticated"),
+           any(a["email"] == "odd@q.example" for a in accounts.list_accounts())), (200, True, True))
+
+
+def limits(api, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("10. how large a holding's numbers may be")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    approve(store, "big@example.com")
+    customer = TestClient(api.app, raise_server_exceptions=False)
+    sign_in(customer, fake, "g-big", "big@example.com", "Big")
+    owner = TestClient(api.app, raise_server_exceptions=False,
+                       headers={"X-Agent-Key": "harness-only-secret"})
+    top = {"shares": 1e12, "avg_cost": 1e9, "stop_loss": 1e9, "trim_at": 1e9}
+
+    for who, client in (("owner", owner), ("customer", customer)):
+        def post(ticker, **fields):
+            api._rate_limit_store.clear()
+            return client.post("/api/positions", json={"ticker": ticker, **fields}).status_code
+
+        for field, limit in top.items():
+            for sign in (1, -1):
+                check(f"{who}: {field} above {sign * limit:g} in size is refused",
+                      post("OVER", **{field: sign * limit * 1.001}), 422)
+        check(f"{who}: the limits are accepted",
+              post("TOP", buy_date="2020-01-01", **top), 200)
+        check(f"{who}: so are the negative ones",
+              post("LOW", buy_date="2020-01-01", **{k: -v for k, v in top.items()}), 200)
+        for held in ("LOW", "TOP"):
+            api._rate_limit_store.clear()
+            r = client.get("/api/portfolio/analytics")
+            tickers = [x["ticker"] for x in r.json().get("positions", [])]
+            check(f"{who}: analytics answers with {held} held", (r.status_code, held in tickers),
+                  (200, True))
+            client.delete(f"/api/positions/{held}")
+        client.delete("/api/positions/OVER")
 
 
 def report():

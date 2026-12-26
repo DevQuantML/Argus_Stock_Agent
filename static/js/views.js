@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=46';
-import { renderMarkdown, escapeHtml } from './md.js?v=46';
-import * as ui from './ui.js?v=46';
-import * as prefs from './theme.js?v=46';
-import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=46';
+import * as api from './api.js?v=47';
+import { renderMarkdown, escapeHtml } from './md.js?v=47';
+import * as ui from './ui.js?v=47';
+import * as prefs from './theme.js?v=47';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=47';
 
 const $ = ui.$;
 const el = ui.el;
@@ -206,7 +206,7 @@ export const SIGNIN_NOTES = {
   busy:        'Too many sign-in attempts from this connection. Wait five minutes and try again.',
   closed:      'New accounts are full at the moment. The free tools below still work.',
   unavailable: 'Google sign-in is not set up on this server.',
-  expired:     'Your session has ended. Sign in again to continue.',
+  expired:     'Your session has ended. Sign in or unlock again to continue.',
 };
 
 export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisitor, onSelfKey } = {}) {
@@ -302,11 +302,16 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
     </div>
 
     <p class="hint" style="margin-top:14px;line-height:1.8">
-      Used only for research you run this session — held in this tab's memory,
-      never written to disk or browser storage, and gone the moment you
-      refresh or close the tab. This does not unlock the owner's book or any
+      Your key is held in this browser tab, goes to this server with each
+      request to be passed to the provider, and is not saved. It is gone when
+      you refresh or close the tab. This does not unlock the owner's book or any
       admin action, only AI research funded by your own key. Not every ARGUS
       instance has this turned on — you'll be told plainly if this one hasn't.</p>
+    <p class="hint" style="margin-top:10px;line-height:1.8">
+      Each verdict made with your key is kept in this browser until you clear
+      it, so <code>history SYM</code> can show it again.</p>
+    <button id="byok-forget" class="btn-g" type="button"
+            style="width:100%;padding:9px;margin-bottom:8px">CLEAR SAVED RESEARCH</button>
     <button id="ld-back" class="btn-g ld-back" type="button">◂ OTHER OPTIONS</button>`;
 
   const paneUnlock = () => `
@@ -390,6 +395,9 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
       b.onclick = () => { provider = b.dataset.v; paint(); };
     });
     paint();
+
+    const forget = $('byok-forget');
+    forget.onclick = () => { api.forgetLocalHistory(); forget.textContent = 'SAVED RESEARCH CLEARED'; };
 
     const tourBtn = $('byok-tour-btn');
     if (tourBtn) tourBtn.onclick = () => startByokTour(seg);
@@ -726,7 +734,7 @@ export function showOnboarding(positions, onDone) {
 
 const money = (v, c) => ui.money(v, c);
 
-export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) {
+export async function renderPortfolio(host, { onOutlook, tier = 'owner', holdings = [] } = {}) {
   host.innerHTML = '';
   const title = el('div', 'r-title', 'ARGUS://PORTFOLIO');
   host.appendChild(title);
@@ -746,7 +754,9 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
     return;
   }
 
-  // Totals strip
+  // Totals strip. The server says what it covers; a figure it could not work
+  // out is null.
+  const live = (d.positions || []).filter(p => !p.error);
   const t = d.totals;
   const strip = el('div', 'pf-strip');
   const cell = (label, value, cls, tip) => {
@@ -759,11 +769,11 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   };
   const tone = (n) => (n === null || n === undefined ? '' : n >= 0 ? 'pos' : 'neg');
   strip.append(
-    cell('INVESTED', money(t.invested)),
-    cell('MARKET VALUE', money(t.market_value)),
+    cell('INVESTED', money(t.invested, t.currency)),
+    cell('MARKET VALUE', money(t.market_value, t.currency)),
     cell('UNREALISED P&L',
       t.unrealized_pnl === null ? '—'
-        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl))}`,
+        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl), t.currency)}`,
       tone(t.unrealized_pnl)),
     cell('RETURN', ui.pct(t.unrealized_pnl_pct), tone(t.unrealized_pnl_pct)),
     cell('XIRR',
@@ -773,22 +783,21 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   );
   host.appendChild(strip);
 
-  if (d.xirr_note) {
-    const n = el('div', 'pf-note', d.xirr_note);
-    host.appendChild(n);
+  for (const line of [
+    t.converted && "In US dollars at today's exchange rates. Gains or losses from currency moves are not measured.",
+    t.left_out.length && `Not in the totals, because the currency could not be converted: ${t.left_out.join(', ')}`,
+    d.xirr_note,
+  ]) {
+    if (line) host.appendChild(el('div', 'pf-note', line));
   }
 
   // Holdings with weight bars
   host.appendChild(el('div', 'r-head', 'HOLDINGS · WEIGHT & CONTRIBUTION'));
   const table = el('div', 'pf-tab');
-  const live = (d.positions || []).filter(p => !p.error);
   const maxW = Math.max(1, ...live.map(p => p.weight_pct || 0));
 
-  for (const p of live.sort((a, b) => (b.weight_pct || 0) - (a.weight_pct || 0))) {
+  for (const p of [...live].sort((a, b) => (b.weight_pct || 0) - (a.weight_pct || 0))) {
     const row = el('div', 'pf-row');
-    row.tabIndex = 0;
-    row.setAttribute('role', 'button');
-    row.title = `${p.ticker} — open research`;
 
     const idc = el('div', 'pf-id');
     idc.appendChild(el('span', 'pf-t', p.ticker));
@@ -799,7 +808,7 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
     const fill = el('i');
     fill.style.width = `${((p.weight_pct || 0) / maxW) * 100}%`;
     bar.appendChild(fill);
-    bar.appendChild(el('span', 'pf-w', `${(p.weight_pct ?? 0).toFixed(1)}%`));
+    bar.appendChild(el('span', 'pf-w', ui.pct(p.weight_pct, 1, false)));
     row.appendChild(bar);
 
     row.appendChild(el('div', 'pf-v tabnum', money(p.market_value, p.currency)));
@@ -807,19 +816,36 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
     pl.title = `${p.shares} sh @ ${money(p.avg_cost, p.currency)}`
              + (p.buy_date ? ` · bought ${p.buy_date}` : ' · no buy date');
     row.appendChild(pl);
+    table.appendChild(opensResearch(row, p.ticker));
+  }
 
-    row.onclick = () => window.dispatchEvent(new CustomEvent('argus:research', { detail: p.ticker }));
-    row.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
-    };
-    table.appendChild(row);
+  // A holding that could not be valued still shows what was recorded for it.
+  for (const p of (d.positions || []).filter(p => p.error)) {
+    const held = holdings.find(h => h.ticker === p.ticker);
+    const mp = held?.my_position;
+    const row = el('div', 'pf-row');
+
+    const idc = el('div', 'pf-id');
+    idc.appendChild(el('span', 'pf-t', p.ticker));
+    idc.appendChild(el('span', 'pf-s dim', held?.sector || ''));
+    row.appendChild(idc);
+
+    const own = el('div', 'pf-own');
+    if (mp) {
+      own.appendChild(el('div', 'tabnum', [
+        `${mp.shares ?? '—'} sh @ ${money(mp.avg_cost)}`,
+        mp.stop_loss !== null && `stop ${money(mp.stop_loss)}`,
+      ].filter(Boolean).join(' · ')));
+      if (mp.thesis) own.appendChild(el('div', 'pf-s dim', mp.thesis));
+    }
+    row.appendChild(own);
+
+    const why = mp && (mp.shares === null || mp.avg_cost === null)
+      ? 'shares or cost missing' : 'no live price';
+    row.appendChild(el('div', 'pf-why', `${why} · not in totals`));
+    table.appendChild(opensResearch(row, p.ticker));
   }
   host.appendChild(table);
-
-  const dead = (d.positions || []).filter(p => p.error);
-  if (dead.length) {
-    host.appendChild(el('div', 'pf-note', `No live price for ${dead.map(p => p.ticker).join(', ')}.`));
-  }
 
   if (tier === 'user') return;      // the outlook is a paid run on the owner's key
 
@@ -829,6 +855,17 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   box.id = 'outlook-box';
   host.appendChild(box);
   await paintOutlook(box, onOutlook, tier);
+}
+
+function opensResearch(row, ticker) {
+  row.tabIndex = 0;
+  row.setAttribute('role', 'button');
+  row.title = `${ticker} — open research`;
+  row.onclick = () => window.dispatchEvent(new CustomEvent('argus:research', { detail: ticker }));
+  row.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
+  };
+  return row;
 }
 
 export async function paintOutlook(box, onOutlook, tier = 'owner') {
@@ -985,6 +1022,10 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
 
   // Positions
   host.appendChild(el('div', 'r-head', 'POSITIONS'));
+  if (!ro) {
+    host.appendChild(el('p', 'hint', 'Cost, stop and trim: in the unit the price is quoted in. '
+      + 'London (.L) is pence, not pounds.'));
+  }
   const ptab = el('div', 'ed-tab');
   ptab.appendChild(rowHead(['TICKER', 'SHARES', 'AVG COST', 'BUY DATE', 'STOP', 'TRIM', '']));
   for (const [t, p] of Object.entries(positions)) {
@@ -1054,14 +1095,11 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
   out.type = 'button';
   out.style.marginTop = '10px';
   out.onclick = async () => {
-    const mine = api.auth.isUser();
-    const done = await api.auth.signOut();
-    // Start over, so nothing of theirs stays on a screen someone else may use.
-    if (mine && done) { location.replace('/'); return; }
+    // Start over, so nothing stays on a screen someone else may use.
+    if (await api.auth.signOut()) { location.replace('/'); return; }
     ui.renderKeyState('visitor', null);
-    ui.toast(done ? 'Signed out. Paid research is locked until you unlock again.'
-                  : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
-             done ? 'info' : 'warn', done ? 4000 : 9000);
+    ui.toast('Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
+             'warn', 9000);
     onChanged && onChanged();
   };
   host.appendChild(out);
@@ -1130,9 +1168,8 @@ async function renderAdmin(host) {
     const ok = await ui.confirmAction(
       'REVOKE ALL GUEST ACCESS',
       'Revokes every issued guest key and signs out every guest immediately. '
-      + 'Your own session is unaffected. Note that rotating AGENT_SECRET does NOT '
-      + 'do this — sessions are checked before the secret is, so this is the only '
-      + 'way to actually cut guests off.',
+      + 'Your own session is unaffected. Changing AGENT_SECRET also signs guests '
+      + 'out, but their keys still work. This button revokes the keys.',
       'REVOKE ALL');
     if (!ok) return;
     try {
@@ -1352,6 +1389,19 @@ async function paintRequests(box) {
       again.onclick = () => approveAndReveal(r, box, { repaintRequests: false });
       acts.appendChild(again);
     }
+    const del = el('button', 'btn-danger', 'DELETE');
+    del.type = 'button'; del.title = `Delete the request from ${r.email}`;
+    del.onclick = async () => {
+      const sure = await ui.confirmAction('DELETE REQUEST',
+        `Delete the request from ${r.email}? Only the request is removed. A guest key `
+        + 'or an account that exists already is not touched, and the address can ask again.',
+        'DELETE');
+      if (!sure) return;
+      try { await api.adminDeleteRequest(r.id); }
+      catch (err) { ui.toast(err.message, 'error'); }
+      await paintRequests(box);      // on a failure too: the list may be out of date
+    };
+    acts.appendChild(del);
     row.appendChild(acts);
     tab.appendChild(row);
   }

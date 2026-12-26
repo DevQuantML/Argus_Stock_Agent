@@ -11,10 +11,12 @@ Hardening applied:
 """
 
 import logging
+import math
 
 import yfinance as yf
 
 from config import MY_PORTFOLIO, WATCHLIST
+from tools.fx import currency_code
 from tools.validator import validate_ticker
 
 
@@ -52,13 +54,17 @@ def _live_book() -> tuple[dict, dict]:
 
 
 def _safe_float(value, default=None):
-    """Convert a value to float, returning default if value is None or invalid."""
+    """Convert a value to float, returning default if value is None or invalid.
+
+    NaN and infinity count as invalid: they cannot be written to JSON.
+    """
     if value is None:
         return default
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def get_price_and_fundamentals(ticker: str) -> dict:
@@ -105,10 +111,10 @@ def get_price_and_fundamentals(ticker: str) -> dict:
             return {"ticker": ticker, "error": "unexpected response format"}
 
         # ── Current price — try multiple fields (yfinance field names vary) ─
-        price = _safe_float(
-            info.get("regularMarketPrice")
-            or info.get("currentPrice")
-            or info.get("previousClose")
+        price = (
+            _safe_float(info.get("regularMarketPrice"))
+            or _safe_float(info.get("currentPrice"))
+            or _safe_float(info.get("previousClose"))
         )
 
         # ── 52-week range ──────────────────────────────────────────────────
@@ -123,7 +129,7 @@ def get_price_and_fundamentals(ticker: str) -> dict:
             "ticker":   ticker,
             "name":     info.get("shortName", ticker),
             "price":    round(price, 2) if price is not None else None,
-            "currency": info.get("currency", "USD"),
+            "currency": currency_code(info.get("currency")),
 
             # Valuation — all may be None; that is fine
             "pe_trailing":  _safe_float(info.get("trailingPE")),
@@ -171,11 +177,11 @@ def add_book_context(stock: dict, positions: dict, watchlist: dict) -> dict:
 
     `positions` and `watchlist` are whichever book the caller is entitled to.
     A copy, because `stock` may be the cached dict every other caller also gets.
+    When the price could not be loaded the entry is still added; only what is
+    worked out from the price is None.
     """
     result = dict(stock)
     ticker = result.get("ticker")
-    if "error" in result:
-        return result
     price = result.get("price")
 
     if ticker in positions:
