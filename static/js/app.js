@@ -375,16 +375,14 @@ function closeTab(sym) {
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
 }
 
-/* A tab with an empty page, on screen. */
+/* Opens a ticker's tab with an empty page. */
 function openTab(sym) {
-  let tab = state.tabs.find(t => t.sym === sym);
-  if (!tab) {
-    tab = { sym };
-    state.tabs.push(tab);
-    if (state.tabs.length > 6) state.tabs.splice(state.tabs[0].sym === state.busy ? 1 : 0, 1);
-  }
-  tab.page = newPage();
-  tab.chart = null;
+  // A new record each time, so whatever still loads for the old page stays there.
+  const tab = { sym, page: newPage(), chart: null };
+  const at = state.tabs.findIndex(t => t.sym === sym);
+  if (at >= 0) state.tabs[at] = tab;
+  else state.tabs.push(tab);
+  if (state.tabs.length > 6) state.tabs.splice(state.tabs[0].sym === state.busy ? 1 : 0, 1);
   state.active = sym;
   // The output goes in the research pane, so the panel must say so.
   setViewChrome('research');
