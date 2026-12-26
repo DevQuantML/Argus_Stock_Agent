@@ -734,7 +734,7 @@ export function showOnboarding(positions, onDone) {
 
 const money = (v, c) => ui.money(v, c);
 
-export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) {
+export async function renderPortfolio(host, { onOutlook, tier = 'owner', holdings = [] } = {}) {
   host.innerHTML = '';
   const title = el('div', 'r-title', 'ARGUS://PORTFOLIO');
   host.appendChild(title);
@@ -754,7 +754,11 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
     return;
   }
 
-  // Totals strip
+  // Totals strip. It covers the priced holdings only, and names a currency only
+  // when they share one.
+  const live = (d.positions || []).filter(p => !p.error);
+  const ccy = ui.sharedCurrency(live);
+  const total = (v) => (live.length ? money(v, ccy) : '—');
   const t = d.totals;
   const strip = el('div', 'pf-strip');
   const cell = (label, value, cls, tip) => {
@@ -767,12 +771,12 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   };
   const tone = (n) => (n === null || n === undefined ? '' : n >= 0 ? 'pos' : 'neg');
   strip.append(
-    cell('INVESTED', money(t.invested)),
-    cell('MARKET VALUE', money(t.market_value)),
+    cell('INVESTED', total(t.invested)),
+    cell('MARKET VALUE', total(t.market_value)),
     cell('UNREALISED P&L',
-      t.unrealized_pnl === null ? '—'
-        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl))}`,
-      tone(t.unrealized_pnl)),
+      !live.length || t.unrealized_pnl === null ? '—'
+        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl), ccy)}`,
+      live.length ? tone(t.unrealized_pnl) : ''),
     cell('RETURN', ui.pct(t.unrealized_pnl_pct), tone(t.unrealized_pnl_pct)),
     cell('XIRR',
       d.xirr === null ? 'N/A' : ui.pct(d.xirr),
@@ -789,14 +793,10 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   // Holdings with weight bars
   host.appendChild(el('div', 'r-head', 'HOLDINGS · WEIGHT & CONTRIBUTION'));
   const table = el('div', 'pf-tab');
-  const live = (d.positions || []).filter(p => !p.error);
   const maxW = Math.max(1, ...live.map(p => p.weight_pct || 0));
 
-  for (const p of live.sort((a, b) => (b.weight_pct || 0) - (a.weight_pct || 0))) {
+  for (const p of [...live].sort((a, b) => (b.weight_pct || 0) - (a.weight_pct || 0))) {
     const row = el('div', 'pf-row');
-    row.tabIndex = 0;
-    row.setAttribute('role', 'button');
-    row.title = `${p.ticker} — open research`;
 
     const idc = el('div', 'pf-id');
     idc.appendChild(el('span', 'pf-t', p.ticker));
@@ -815,19 +815,36 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
     pl.title = `${p.shares} sh @ ${money(p.avg_cost, p.currency)}`
              + (p.buy_date ? ` · bought ${p.buy_date}` : ' · no buy date');
     row.appendChild(pl);
+    table.appendChild(opensResearch(row, p.ticker));
+  }
 
-    row.onclick = () => window.dispatchEvent(new CustomEvent('argus:research', { detail: p.ticker }));
-    row.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
-    };
-    table.appendChild(row);
+  // A holding that could not be valued still shows what was recorded for it.
+  for (const p of (d.positions || []).filter(p => p.error)) {
+    const held = holdings.find(h => h.ticker === p.ticker);
+    const mp = held?.my_position;
+    const row = el('div', 'pf-row');
+
+    const idc = el('div', 'pf-id');
+    idc.appendChild(el('span', 'pf-t', p.ticker));
+    idc.appendChild(el('span', 'pf-s dim', held?.sector || ''));
+    row.appendChild(idc);
+
+    const own = el('div', 'pf-own');
+    if (mp) {
+      own.appendChild(el('div', 'tabnum', [
+        `${mp.shares ?? '—'} sh @ ${money(mp.avg_cost)}`,
+        mp.stop_loss !== null && `stop ${money(mp.stop_loss)}`,
+      ].filter(Boolean).join(' · ')));
+      if (mp.thesis) own.appendChild(el('div', 'pf-s dim', mp.thesis));
+    }
+    row.appendChild(own);
+
+    const why = mp && (mp.shares === null || mp.avg_cost === null)
+      ? 'shares or cost missing' : 'no live price';
+    row.appendChild(el('div', 'pf-why', `${why} · not in totals`));
+    table.appendChild(opensResearch(row, p.ticker));
   }
   host.appendChild(table);
-
-  const dead = (d.positions || []).filter(p => p.error);
-  if (dead.length) {
-    host.appendChild(el('div', 'pf-note', `No live price for ${dead.map(p => p.ticker).join(', ')}.`));
-  }
 
   if (tier === 'user') return;      // the outlook is a paid run on the owner's key
 
@@ -837,6 +854,17 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner' } = {}) 
   box.id = 'outlook-box';
   host.appendChild(box);
   await paintOutlook(box, onOutlook, tier);
+}
+
+function opensResearch(row, ticker) {
+  row.tabIndex = 0;
+  row.setAttribute('role', 'button');
+  row.title = `${ticker} — open research`;
+  row.onclick = () => window.dispatchEvent(new CustomEvent('argus:research', { detail: ticker }));
+  row.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); }
+  };
+  return row;
 }
 
 export async function paintOutlook(box, onOutlook, tier = 'owner') {
@@ -1356,6 +1384,19 @@ async function paintRequests(box) {
       again.onclick = () => approveAndReveal(r, box, { repaintRequests: false });
       acts.appendChild(again);
     }
+    const del = el('button', 'btn-danger', 'DELETE');
+    del.type = 'button'; del.title = `Delete the request from ${r.email}`;
+    del.onclick = async () => {
+      const sure = await ui.confirmAction('DELETE REQUEST',
+        `Delete the request from ${r.email}? Only the request is removed. A guest key `
+        + 'or an account that exists already is not touched, and the address can ask again.',
+        'DELETE');
+      if (!sure) return;
+      try { await api.adminDeleteRequest(r.id); }
+      catch (err) { ui.toast(err.message, 'error'); }
+      await paintRequests(box);      // on a failure too: the list may be out of date
+    };
+    acts.appendChild(del);
     row.appendChild(acts);
     tab.appendChild(row);
   }

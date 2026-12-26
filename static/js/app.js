@@ -585,11 +585,11 @@ async function loadFree(sym, { withPipeline = true } = {}) {
   const bits = [];
   if (s.pct_from_52w_high !== null && s.pct_from_52w_high !== undefined)
     bits.push(`${ui.pct(s.pct_from_52w_high)} from 52w high`);
-  if (s.market_cap) bits.push(`${ui.compact(s.market_cap)} cap`);
+  if (s.market_cap) bits.push(`${ui.compact(s.market_cap, state.quant.currencies?.amounts)} cap`);
   if (s.analyst_rating) bits.push(String(s.analyst_rating).replace(/_/g, ' '));
   id.innerHTML =
     `<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
-       <span style="font-size:22px;color:var(--white);font-weight:700" class="tabnum">${ui.money(s.price, s.currency)}</span>
+       <span style="font-size:22px;color:var(--white);font-weight:700" class="tabnum">${escapeHtml(ui.money(s.price, s.currency))}</span>
      </div>`;
   const nameLine = document.createElement('div');
   nameLine.className = 'dim';
@@ -704,6 +704,7 @@ function aiLockedNote(spent, spentHr) {
 /* Mark every stage after the one that failed, so a halted run reads as halted
    rather than as four stages that mysteriously never started. */
 function markRemainingLocked(failedKey, why) {
+  if (state.run) state.run.labelled = true;   // so "skipped" does not paint over `why`
   let seen = false;
   for (const [k] of AI_MODULES) {
     if (k === failedKey) { seen = true; continue; }
@@ -891,7 +892,7 @@ async function research(rawSym, { paid = true, question } = {}) {
     const texts = {};
     for (const [key, label] of AI_MODULES) {
       if (!sel[key]) continue;
-      if (state.run.cancelled) { ui.pipeline.set(key, 'skipped'); continue; }
+      if (state.run.cancelled) { if (!state.run.labelled) ui.pipeline.set(key, 'skipped'); continue; }
 
       ui.pipeline.set(key, 'running');
       const t = performance.now();
@@ -933,7 +934,7 @@ async function research(rawSym, { paid = true, question } = {}) {
           ui.pipeline.set(key, 'failed');
           state.run.cancelled = true;
           ui.toast(err.message, 'error', 9000);
-          markRemainingLocked(key, 'provider down');
+          markRemainingLocked(key, api.isNoPrice(err) ? 'not run' : 'provider down');
           refreshTier();
         }
         else if (err.kind === 'budget' || err.kind === 'bound') {
@@ -1005,7 +1006,7 @@ async function research(rawSym, { paid = true, question } = {}) {
         ui.pipeline.set('synthesis', err.kind === 'aborted' ? 'cancelled' : 'failed');
         if (err.kind !== 'aborted') ui.toast(`synthesis: ${err.message}`, 'warn');
       }
-    } else if (sel.synthesis) {
+    } else if (sel.synthesis && !state.run.labelled) {
       ui.pipeline.set('synthesis', 'skipped');
     }
 
@@ -1077,7 +1078,7 @@ async function runSelfKeyResearch(sym, question, o) {
   const texts = {};
   for (const [modKey, label] of AI_MODULES) {
     if (!sel[modKey]) continue;
-    if (state.run.cancelled) { ui.pipeline.set(modKey, 'skipped'); continue; }
+    if (state.run.cancelled) { if (!state.run.labelled) ui.pipeline.set(modKey, 'skipped'); continue; }
 
     ui.pipeline.set(modKey, 'running');
     const t = performance.now();
@@ -1132,7 +1133,7 @@ async function runSelfKeyResearch(sym, question, o) {
         ui.pipeline.set(modKey, 'failed');
         state.run.cancelled = true;
         ui.toast(err.message || 'The provider call failed.', 'error', 8000);
-        markRemainingLocked(modKey, 'stopped');
+        markRemainingLocked(modKey, api.isNoPrice(err) ? 'not run' : 'stopped');
       } else {
         ui.pipeline.set(modKey, 'failed');
         ui.toast(`${modKey}: ${err.message}`, 'warn');
@@ -1178,7 +1179,7 @@ async function runSelfKeyResearch(sym, question, o) {
       ui.pipeline.set('synthesis', err.kind === 'aborted' ? 'cancelled' : 'failed');
       if (err.kind !== 'aborted') ui.toast(`synthesis: ${err.message}`, 'warn');
     }
-  } else if (sel.synthesis) {
+  } else if (sel.synthesis && !state.run.labelled) {
     ui.pipeline.set('synthesis', 'skipped');
   }
 
@@ -1447,7 +1448,7 @@ async function scan() {
       line.className = 'pl done';
       line.innerHTML =
         `<span class="ic">✓</span><span class="nm">${r.sym}  ` +
-        `<span class="dim">${ui.money(s.price, s.currency)} · ` +
+        `<span class="dim">${escapeHtml(ui.money(s.price, s.currency))} · ` +
         `DCF ${up === null || up === undefined ? 'n/a' : ui.pct(up)} · ${flags} flags</span></span>` +
         `<span class="mt ${r.chg >= 0 ? 'pos' : 'neg'}">${ui.pct(r.chg)}</span>`;
     } catch (err) {
@@ -1790,7 +1791,9 @@ async function showView(name) {
   }
 
   if (name === 'portfolio') {
-    await views.renderPortfolio(out, { onOutlook: runOutlook, tier: tier() });
+    await views.renderPortfolio(out, {
+      onOutlook: runOutlook, tier: tier(), holdings: state.portfolio,
+    });
   } else {
     await views.renderProfile(out, { onChanged: refreshBook, tier: tier() });
   }
