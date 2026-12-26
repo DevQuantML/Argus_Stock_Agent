@@ -14,11 +14,14 @@ watchlist, profile and saved research. Your owner key keeps working as before.
 ## 1. Get the sign-in credential from Google (free)
 
 1. Open <https://console.cloud.google.com/auth/overview> and pick your project.
-2. **Branding**: enter the app name and a support email, and add your site under
-   authorised domains if asked. Save.
-3. **Audience**: choose **External**. Then press **Publish app** and confirm, so
-   the status reads **In production**. ARGUS only asks for name and email, so
-   Google does not need to review it.
+2. Press **Get started** and fill in the app name, a support email, **External**
+   and a contact email. Agree to Google's policy and press **Create**. If there is
+   no such button, check the same things under **Branding** and **Audience**.
+3. **Audience** → **Publish app**, and confirm, so the status reads **In
+   production**. ARGUS only asks for name and email, so Google does not need to
+   review it. People see your site's address on Google's page, not the app name:
+   showing the name needs a brand check, with a domain you own, a home page and a
+   privacy page.
 4. **Clients** → **Create client** → **Web application**. Under **Authorised
    redirect URIs** add exactly this, with your own site address:
 
@@ -26,8 +29,14 @@ watchlist, profile and saved research. Your owner key keeps working as before.
    https://YOUR-SITE/auth/google/callback
    ```
 
-5. Copy the **client ID** and **client secret**. The secret is a password: keep
-   it out of the code, chat and screenshots.
+5. Copy the **client ID** and **client secret**. Google shows the secret only this
+   once; if you lose it, add a new one on the client's page. It is a password: keep
+   it out of the code, chat and screenshots. Google deletes a client that nobody
+   uses for six months.
+
+**Your site address:** Cloud Run can give one site two addresses. Use the one you
+open and share, here and in `PUBLIC_BASE_URL`. Someone who starts on the other one
+is sent to this one to sign in.
 
 ## 2. Give the values to the server
 
@@ -36,11 +45,14 @@ watchlist, profile and saved research. Your owner key keeps working as before.
 | `GOOGLE_CLIENT_ID` | the client ID |
 | `GOOGLE_CLIENT_SECRET` | the client secret |
 | `PUBLIC_BASE_URL` | `https://YOUR-SITE`, with nothing after the name |
+| `TRUST_PROXY` | `1` on Cloud Run. Without it all visitors share one limit, so one stranger's wrong keys can lock everybody out for 15 minutes |
 | `ACCOUNTS_OPEN` | leave blank: you approve each person. `1` lets anyone in |
 
 On Cloud Run: open the service → **Edit & deploy new revision** → **Variables &
-secrets**. Add the client secret as a *secret*, the rest as plain variables. For
-a local run, put them in `.env`, use `PUBLIC_BASE_URL=http://localhost:8000`, and
+secrets**. Add the client secret as a *secret*, the rest as plain variables. The
+account the service runs as needs the role **Secret Manager Secret Accessor** on
+that secret, or the new revision fails and the old one keeps running. For a local
+run, put them in `.env`, use `PUBLIC_BASE_URL=http://localhost:8000`, and
 add `http://localhost:8000/auth/google/callback` as a second redirect address.
 
 If the button does not appear, one of the three values is missing or
@@ -62,6 +74,10 @@ address can ask again. To keep someone out, use DENY or SUSPEND instead.
 
 Limits: 1,000 accounts, and for each one 50 holdings, 50 watchlist tickers and
 the last 100 research runs.
+
+**To turn it off,** remove `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and
+`PUBLIC_BASE_URL`. That stops new sign-ins only: whoever is already signed in stays
+so for up to 30 days, unless you SUSPEND them.
 
 ## 4. Before you open it to everyone
 
