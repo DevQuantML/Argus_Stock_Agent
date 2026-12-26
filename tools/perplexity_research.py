@@ -569,6 +569,12 @@ def _build_context(ticker: str, stock: dict, quant: dict, brent: dict) -> str:
     def per_share(source: dict, key: str) -> str:
         return _money(source.get(key, 'N/A'), ccy)
 
+    # Yahoo divides a value in the trading currency by sales or profit in the
+    # filing currency: 0.365 times sales for TSM.
+    ps_ratio, ev_ebitda = stock.get('ps_ratio', 'N/A'), stock.get('ev_ebitda', 'N/A')
+    if quant.get("currency_mismatch"):
+        ps_ratio = ev_ebitda = 'N/A'
+
     implied = quant.get("dcf_implied_growth_pct")
     implied_line = (
         f"  Implied growth (reverse DCF): {implied}%/yr — what today's price already assumes"
@@ -601,7 +607,7 @@ Quant flags:
   Price: {per_share(stock, 'price')}{' USD' if ccy == 'USD' else ''}
   Market Cap: {market_cap}
   P/E trailing: {stock.get('pe_trailing', 'N/A')} | P/E forward: {stock.get('pe_forward', 'N/A')}
-  P/S: {stock.get('ps_ratio', 'N/A')} | EV/EBITDA: {stock.get('ev_ebitda', 'N/A')}
+  P/S: {ps_ratio} | EV/EBITDA: {ev_ebitda}
   Revenue Growth YoY: {stock.get('revenue_growth_yoy', 'N/A')}
   Gross Margin: {stock.get('gross_margin', 'N/A')} | Operating Margin: {stock.get('operating_margin', 'N/A')}
   52W High: {per_share(stock, '52w_high')} | 52W Low: {per_share(stock, '52w_low')}

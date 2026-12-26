@@ -1347,6 +1347,18 @@ def currencies_in_prompts():
     check("another company's unnamed filing currency is left out",
           "operating income 2,000 (" in sent["report"][1], True)
 
+    # Yahoo divides a value in the trading currency by sales or profit in the
+    # filing currency, so the two ratios mean something only when those agree.
+    for label, mismatch, want in (
+            ("files in the currency it trades in", None, "P/S: 8.1 | EV/EBITDA: 21.4\n"),
+            ("files in another", {"market": "USD", "financial": "TWD", "resolved": True},
+             "P/S: N/A | EV/EBITDA: N/A\n"),
+            ("files in another whose rate did not load",
+             {"market": "USD", "financial": "TWD", "resolved": False}, "P/S: N/A | EV/EBITDA: N/A\n")):
+        text = pr._build_context("CCY", {"currency": "USD", "ps_ratio": 8.1, "ev_ebitda": 21.4},
+                                 {"currency_mismatch": mismatch} if mismatch else {}, {"error": "x"})
+        check(f"a company that {label}: {want.strip()}", want in text, True)
+
     # ── 19. Without search, nothing is asked for that needs it ─────────────
     usd = ("USD", "USD", "USD")
     live, offline = (all_prompts(pr, store, name, usd) for name in ("perplexity", "groq"))
