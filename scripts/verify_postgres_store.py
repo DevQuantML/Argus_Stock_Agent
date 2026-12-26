@@ -386,6 +386,26 @@ def main():
     check("...which puts it back in pending",
           store.get_access_request(req["id"])["status"], "pending")
 
+    section("access requests — deleting")
+    check("a request is deleted", store.delete_access_request(req["id"]), True)
+    check("...and is gone", store.get_access_request(req["id"]), None)
+    check("an unknown id says there was none", store.delete_access_request(req["id"]), False)
+    check("so does an id no database can hold", store.delete_access_request(2 ** 70), False)
+    check("the same address can ask again",
+          store.create_access_request("a@example.com", "a@example.com", ""), ("ok", True))
+    real_pending = store._MAX_PENDING
+    try:
+        store._exec("DELETE FROM access_requests")
+        store._MAX_PENDING = 1
+        store.create_access_request("one@q.example", "one@q.example", "")
+        full = store.create_access_request("two@q.example", "two@q.example", "")[0]
+        store.delete_access_request(store.list_access_requests()[0]["id"])
+        freed = store.create_access_request("two@q.example", "two@q.example", "")[0]
+        check("deleting a waiting request frees its place in the queue", (full, freed), ("closed", "ok"))
+    finally:
+        store._MAX_PENDING = real_pending
+        store._exec("DELETE FROM access_requests")
+
 
 try:
     main()

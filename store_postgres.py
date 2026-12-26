@@ -1159,6 +1159,14 @@ def reopen_access_request(req_id: int) -> bool:
             return cur.rowcount > 0
 
 
+def delete_access_request(req_id: int) -> bool:
+    """Remove a request whatever its status; False when there was none."""
+    with _txn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM access_requests WHERE id = %s", (req_id,))
+            return cur.rowcount > 0
+
+
 # ── Outlook cache ─────────────────────────────────────────────────────────
 
 def save_outlook(payload: dict) -> None:

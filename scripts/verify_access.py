@@ -1439,6 +1439,57 @@ def main():
         store._MAX_PENDING, store._MAX_REQUESTS = real_limits
         empty_queue()
 
+    section("the owner can delete an access request")
+    api._rate_limit_store.clear()
+    api._auth_fail_store.clear()
+
+    def filed(who):
+        store.create_access_request(f"{who}@del.example", f"{who}@del.example", "")
+        return next(r["id"] for r in store.list_access_requests()
+                    if r["email_norm"] == f"{who}@del.example")
+
+    def there(req_id):
+        return store.get_access_request(req_id) is not None
+
+    owner = owner_client()
+    _, friend_raw, _ = store.create_guest_key("kept")
+    friend = TestClient(api.app)
+    friend.post("/api/session", json={"key": friend_raw})
+    keys_before = store.list_guest_keys()
+    for status in ("pending", "approved", "denied"):
+        req_id = filed(status)
+        if status != "pending":
+            store.decide_access_request(req_id, status)
+        url = f"/api/admin/access-requests/{req_id}"
+        check(f"keyless DELETE is 401 ({status})",
+              (TestClient(api.app).delete(url).status_code, there(req_id)), (401, True))
+        check(f"a guest's DELETE is 403 ({status})",
+              (friend.delete(url).status_code, there(req_id)), (403, True))
+        r = owner.delete(url)
+        check(f"the owner deletes a request ({status})",
+              (r.status_code, r.json(), there(req_id)), (200, {"ok": True}, False))
+        check(f"...and a second DELETE is 404 ({status})", owner.delete(url).status_code, 404)
+        check(f"...and the same address can ask again ({status})",
+              store.create_access_request(f"{status}@del.example", f"{status}@del.example", ""),
+              ("ok", True))
+    check("an id no database can hold is unknown, not an error",
+          owner.delete(f"/api/admin/access-requests/{2 ** 70}").status_code, 404)
+    check("deleting requests changed no guest key or session",
+          (store.list_guest_keys(), friend.get("/api/portfolio").status_code), (keys_before, 200))
+
+    store._exec("DELETE FROM access_requests")
+    real_pending = store._MAX_PENDING
+    store._MAX_PENDING = 1
+    try:
+        first = filed("first")
+        full = store.create_access_request("next@del.example", "next@del.example", "")[0]
+        owner.delete(f"/api/admin/access-requests/{first}")
+        freed = store.create_access_request("next@del.example", "next@del.example", "")[0]
+        check("deleting a waiting request frees its place in the queue", (full, freed), ("closed", "ok"))
+    finally:
+        store._MAX_PENDING = real_pending
+        store._exec("DELETE FROM access_requests")
+
     section("HR preview key — revoked, then reset")
     api._rate_limit_store.clear()
     api._auth_fail_store.clear()
@@ -1481,6 +1532,7 @@ def main():
                 return pd.DataFrame({"Close": [close] if close is not None else []})
 
         oil_price.yf.Ticker = _T
+        oil_price._last = None          # the last price is kept otherwise
         try:
             return oil_price.get_brent_price()
         finally:

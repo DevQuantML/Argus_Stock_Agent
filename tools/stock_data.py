@@ -16,6 +16,7 @@ import math
 import yfinance as yf
 
 from config import MY_PORTFOLIO, WATCHLIST
+from tools.fx import currency_code
 from tools.validator import validate_ticker
 
 
@@ -128,7 +129,7 @@ def get_price_and_fundamentals(ticker: str) -> dict:
             "ticker":   ticker,
             "name":     info.get("shortName", ticker),
             "price":    round(price, 2) if price is not None else None,
-            "currency": info.get("currency", "USD"),
+            "currency": currency_code(info.get("currency")),
 
             # Valuation — all may be None; that is fine
             "pe_trailing":  _safe_float(info.get("trailingPE")),
@@ -176,11 +177,11 @@ def add_book_context(stock: dict, positions: dict, watchlist: dict) -> dict:
 
     `positions` and `watchlist` are whichever book the caller is entitled to.
     A copy, because `stock` may be the cached dict every other caller also gets.
+    When the price could not be loaded the entry is still added; only what is
+    worked out from the price is None.
     """
     result = dict(stock)
     ticker = result.get("ticker")
-    if "error" in result:
-        return result
     price = result.get("price")
 
     if ticker in positions:

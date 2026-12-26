@@ -52,6 +52,14 @@ _CCY_RE = re.compile(r"^[A-Z]{3}$")
 _HUNDREDTHS = {"GBp": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
 
 
+def currency_code(value) -> str | None:
+    """`value` as it stands if it is three letters (GBp, ZAc and ILA are), else
+    None. Codes come from Yahoo and go into prompts."""
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{3}", value):
+        return value
+    return None
+
+
 def main_unit(price: float | None, ccy: str | None) -> tuple[float | None, str | None, int]:
     """(price in the main unit, main currency code, quoted units per main unit)."""
     if ccy not in _HUNDREDTHS:

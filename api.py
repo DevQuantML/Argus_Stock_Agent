@@ -1279,7 +1279,7 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
                 "name":     data.get("name", ticker),
                 "sector":   cfg.get("sector"),
                 "price":    data.get("price"),
-                "currency": data.get("currency", "USD"),
+                "currency": data.get("currency"),  # null if unknown: never assume dollars
                 "pct_from_52w_high": data.get("pct_from_52w_high"),
                 "analyst_target":    data.get("analyst_target"),
                 "my_position":       add_book_context(data, book, {}).get("my_position"),
@@ -2292,6 +2292,7 @@ def auth_google_callback(request: Request, background_tasks: BackgroundTasks,
         return _signin_ended("unavailable")
     try:
         who = google_login.finish(code, state, request.cookies.get(_FLOW_COOKIE, ""))
+        who = who._replace(email=_storable(who.email), name=_storable(who.name))
         outcome, user_id = accounts.admit(who.sub, who.email, who.name, open_to_all=_accounts_open())
         if outcome == "pending":
             filed, is_new = store.create_access_request(who.email, who.email.lower(), "", via="google")
@@ -2585,6 +2586,21 @@ def api_admin_reopen(req_id: int):
         raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_admin_reopen: error (type=%s): %s", type(exc).__name__, exc)
+        return JSONResponse(status_code=500, content={"error": "internal server error"})
+
+
+@app.delete("/api/admin/access-requests/{req_id}", dependencies=[Depends(require_owner)])
+def api_admin_delete_request(req_id: int):
+    """Remove a request for good. No key, account or session changes, and the
+    address can ask again."""
+    try:
+        if not store.delete_access_request(req_id):
+            return JSONResponse(status_code=404, content={"error": "no such request"})
+        return {"ok": True}
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
+    except Exception as exc:
+        logger.debug("api_admin_delete_request: error (type=%s): %s", type(exc).__name__, exc)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
@@ -2960,7 +2976,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
             sh    = cfg.get("shares")
             avg   = cfg.get("avg_cost")
             if price is None or sh is None or avg is None:
-                rows.append({"ticker": t, "error": "no price"})
+                rows.append({"ticker": t, "error": "no price", "currency": None})
                 continue
 
             cost, mkt = sh * avg, sh * price
@@ -2977,7 +2993,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
             rows.append({
                 "ticker": t, "name": data.get("name", t), "sector": cfg.get("sector"),
                 "shares": sh, "avg_cost": avg, "price": price,
-                "currency": data.get("currency", "USD"), "buy_date": cfg.get("buy_date"),
+                "currency": data.get("currency"), "buy_date": cfg.get("buy_date"),
                 "cost_basis": round(cost, 2), "market_value": round(mkt, 2),
                 "pnl": round(mkt - cost, 2),
                 "pnl_pct": round(((mkt - cost) / cost) * 100, 2) if cost else None,

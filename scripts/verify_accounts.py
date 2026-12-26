@@ -636,6 +636,7 @@ def queues(api, store):
 
 
 def unstorable(api, store):
+    import accounts
     from fastapi.testclient import TestClient
     from tools import google_login
     section("9. values that cannot be stored")
@@ -690,6 +691,26 @@ def unstorable(api, store):
     check("synthesis text is cleaned too", got, ("abc", "", "", "ok"))
     r = post(anyone, "/api/access-request", '{"note":"\\ud800","email":5}')
     check("a refused body holding them is still answered", r.status_code, 422)
+
+    odd = TestClient(api.app, raise_server_exceptions=False)
+    name, email = "O\x00d\ud800d", "od\x00d\ud800@q.example"
+    r = sign_in(odd, fake, "g-odd", email, name)
+    check("a Google address with them waits for approval", r.headers["location"], "/?signin=pending")
+    row = next((x for x in store.list_access_requests() if x["email_norm"] == "odd@q.example"), None)
+    check("...and is stored without them", row and row["email"], "odd@q.example")
+    store.decide_access_request(row["id"] if row else 0, "approved")
+    r = sign_in(odd, fake, "g-odd", email, name)
+    me = odd.get("/api/session").json()
+    check("...then signs in", (r.headers["location"], me.get("authenticated")), ("/", True))
+    check("...under the cleaned name and address",
+          [(a["name"], a["email"]) for a in accounts.list_accounts() if a["email"] == "odd@q.example"],
+          [("Odd", "odd@q.example")])
+
+    owner = TestClient(api.app, headers={"X-Agent-Key": "harness-only-secret"})
+    r = owner.delete(f"/api/admin/access-requests/{row['id'] if row else 0}")
+    check("deleting a customer's request leaves their account and session",
+          (r.status_code, odd.get("/api/session").json().get("authenticated"),
+           any(a["email"] == "odd@q.example" for a in accounts.list_accounts())), (200, True, True))
 
 
 def limits(api, store):

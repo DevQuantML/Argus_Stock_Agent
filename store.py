@@ -1236,6 +1236,15 @@ def reopen_access_request(req_id: int) -> bool:
         return cur.rowcount > 0
 
 
+def delete_access_request(req_id: int) -> bool:
+    """Remove a request whatever its status; False when there was none."""
+    try:
+        with _lock, _connect() as c:
+            return c.execute("DELETE FROM access_requests WHERE id = ?", (req_id,)).rowcount > 0
+    except OverflowError:       # too large for any row to have it
+        return False
+
+
 # ── Outlook cache ─────────────────────────────────────────────────────────
 
 def save_outlook(payload: dict) -> None:
