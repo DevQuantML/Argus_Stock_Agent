@@ -46,10 +46,11 @@ _cache_lock = threading.Lock()
 _CCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
-# Some markets quote in a hundredth of the currency: London in pence,
-# Johannesburg in cents, Tel Aviv in agorot. Yahoo's market value and the
-# statements are in the main unit. The codes are case-sensitive: GBp is not GBP.
-_HUNDREDTHS = {"GBp": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+# Some markets quote in a small unit of the currency: London in pence,
+# Johannesburg in cents, Tel Aviv in agorot, Kuwait in fils (1000 to a dinar).
+# Yahoo's market value and the statements are in the main unit. The codes are
+# case-sensitive: GBp is not GBP.
+_SMALL_UNITS = {"GBp": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA": ("ILS", 100), "KWF": ("KWD", 1000)}
 
 
 def currency_code(value) -> str | None:
@@ -62,9 +63,10 @@ def currency_code(value) -> str | None:
 
 def main_unit(price: float | None, ccy: str | None) -> tuple[float | None, str | None, int]:
     """(price in the main unit, main currency code, quoted units per main unit)."""
-    if ccy not in _HUNDREDTHS:
+    if ccy not in _SMALL_UNITS:
         return price, ccy, 1
-    return (None if price is None else price / 100), _HUNDREDTHS[ccy], 100
+    main, units = _SMALL_UNITS[ccy]
+    return (None if price is None else price / units), main, units
 
 
 def _finite_positive(value) -> float | None:
@@ -120,7 +122,7 @@ def rate(from_ccy: str | None, to_ccy: str | None) -> dict | None:
     if not isinstance(from_ccy, str) or not isinstance(to_ccy, str):
         return None
     # Upper-casing would turn pence into pounds at a rate of 1.
-    if from_ccy in _HUNDREDTHS or to_ccy in _HUNDREDTHS:
+    if from_ccy in _SMALL_UNITS or to_ccy in _SMALL_UNITS:
         return None
 
     src, dst = from_ccy.strip().upper(), to_ccy.strip().upper()
