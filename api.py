@@ -2071,19 +2071,19 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
         # An HR key that has already burned all 5 runs, or that the owner
         # revoked from the admin panel, must not mint a fresh session — the
         # farewell at run 5 is supposed to be the end of the visit, not a
-        # speed bump a page refresh clears. Same 401 code either way,
-        # deliberately: the caller already holds the key, so naming which of
-        # the two it hit costs nothing (unlike the guest branch's "expired
-        # vs unauthorized" distinction, which protects against a guesser who
-        # does NOT yet hold a key).
+        # speed bump a page refresh clears. Same 401 code either way (the
+        # frontend shows the message), but the message names which it was:
+        # the caller already holds the key, so that costs nothing.
         if usage["revoked"] or usage["exhausted"]:
             _record_auth_failure(request)
             logger.warning("api_session_create: rejected spent/revoked HR key from IP %s",
                            client_ip)
             return JSONResponse(
                 status_code=401,
-                content={"error": "your five preview research runs are used — thank you "
-                                   "for taking a look", "code": "hr_spent", "detail": usage},
+                content={"error": "this preview key has been revoked" if usage["revoked"]
+                                  else "your five preview research runs are used — thank you "
+                                       "for taking a look",
+                         "code": "hr_spent", "detail": usage},
             )
         key_expires = datetime.fromisoformat(row["expires_at"])
         token, expires = store.create_session("guest", row["id"], expires_at=key_expires)

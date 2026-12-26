@@ -194,6 +194,8 @@ CREATE TABLE IF NOT EXISTS meta (
 # whole point of this being an independent sibling, and would also risk
 # reintroducing the sys.modules split-brain this file exists to avoid).
 RESEARCH_HISTORY_LIMIT = 20
+# And across all tickers for one guest or preview key: tickers are free to invent.
+RESEARCH_TOTAL_LIMIT = 100
 
 _now = lambda: datetime.now(timezone.utc).isoformat()
 
@@ -1027,7 +1029,10 @@ def consume_run_unit(key_id: int, ticker: str, mode: str, unit: str) -> str:
 
     with _txn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM guest_keys WHERE id = %s AND role = 'hr'", (key_id,))
+            # The row lock makes a second server copy wait here until this claim
+            # commits, so both cannot count four runs and each start a fifth.
+            cur.execute("SELECT * FROM guest_keys WHERE id = %s AND role = 'hr' FOR UPDATE",
+                        (key_id,))
             row = cur.fetchone()
             if row is None:
                 return "missing"
@@ -1073,12 +1078,13 @@ def refund_run_unit(key_id: int, ticker: str, mode: str, unit: str) -> None:
 
 
 def reset_hr_budget(key_id: int) -> bool:
-    """Admin action: wipe an HR key's run ledger. See store.py's identical
-    function for the role='hr' scoping rationale."""
+    """Admin action: wipe an HR key's run ledger and lift a revocation. See
+    store.py's identical function."""
     with _txn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM guest_keys WHERE id = %s AND role = 'hr'", (key_id,))
-            if cur.fetchone() is None:
+            cur.execute("UPDATE guest_keys SET revoked_at = NULL "
+                        "WHERE id = %s AND role = 'hr'", (key_id,))
+            if cur.rowcount == 0:
                 return False
             cur.execute("DELETE FROM key_run_units WHERE key_id = %s", (key_id,))
         return True
@@ -1094,9 +1100,12 @@ def create_access_request(email: str, email_norm: str, note: str,
                           via: str = "form") -> tuple[str, bool]:
     with _txn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'")
+            # Each way in has its own queue, so filling the public form cannot
+            # close Google sign-up, or the other way round.
+            cur.execute("SELECT COUNT(*) AS n FROM access_requests "
+                        "WHERE status = 'pending' AND via = %s", (via,))
             pending = cur.fetchone()["n"]
-            cur.execute("SELECT COUNT(*) AS n FROM access_requests")
+            cur.execute("SELECT COUNT(*) AS n FROM access_requests WHERE via = %s", (via,))
             total = cur.fetchone()["n"]
             cur.execute("SELECT id FROM access_requests WHERE email_norm = %s", (email_norm,))
             existing = cur.fetchone()
@@ -1212,6 +1221,16 @@ def save_research_run(ticker: str, mode: str, tier: str,
                    )""",
                 (ticker, tier, guest_key_id, RESEARCH_HISTORY_LIMIT),
             )
+            if guest_key_id is not None:
+                cur.execute(
+                    """DELETE FROM research_runs WHERE id IN (
+                           SELECT id FROM research_runs
+                           WHERE tier = %s AND guest_key_id = %s
+                           ORDER BY created_at DESC, id DESC
+                           OFFSET %s
+                       )""",
+                    (tier, guest_key_id, RESEARCH_TOTAL_LIMIT),
+                )
             return new_id
 
 

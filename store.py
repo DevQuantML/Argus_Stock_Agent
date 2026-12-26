@@ -196,6 +196,8 @@ CREATE TABLE IF NOT EXISTS meta (
 # holds from the very first write rather than however long until a sweep
 # next runs.
 RESEARCH_HISTORY_LIMIT = 20
+# And across all tickers for one guest or preview key: tickers are free to invent.
+RESEARCH_TOTAL_LIMIT = 100
 
 _now = lambda: datetime.now(timezone.utc).isoformat()
 
@@ -300,10 +302,10 @@ def _rows(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
 
 
 def _exec(sql: str, args: tuple = ()) -> None:
-    with _lock:
-        c = _connect()
+    # `with conn` commits, or rolls back if the statement fails. A failed write
+    # left open would make the next BEGIN IMMEDIATE fail too.
+    with _lock, _connect() as c:
         c.execute(sql, args)
-        c.commit()
 
 
 @contextmanager
@@ -791,14 +793,12 @@ def revoke_guest_key(key_id: int) -> bool:
     request; deleting the rows as well means the session does not linger in the
     table waiting for an expiry that no longer matters.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute(
             "UPDATE guest_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             (_now(), key_id),
         )
         c.execute("DELETE FROM sessions WHERE guest_key_id = ?", (key_id,))
-        c.commit()
         return cur.rowcount > 0
 
 
@@ -1122,22 +1122,18 @@ def refund_run_unit(key_id: int, ticker: str, mode: str, unit: str) -> None:
 
 
 def reset_hr_budget(key_id: int) -> bool:
-    """Admin action: wipe an HR key's run ledger, restoring a full 5 runs.
+    """Admin action: wipe an HR key's run ledger, restoring a full 5 runs, and
+    lift a revocation — reset is the owner choosing to hand the key out again.
 
-    Returns False for anything that is not an 'hr'-role row — this must
-    never be reachable against a real guest's dive ledger by an id mix-up,
-    and key_run_units is a table only HR rows ever write to, so scoping the
-    guard to role='hr' here is what keeps that true even if a caller passes
-    a stray id.
+    Returns False for anything that is not an 'hr'-role row, so an id mix-up
+    can never revive a revoked guest key.
     """
-    with _lock:
-        c = _connect()
-        row = c.execute("SELECT id FROM guest_keys WHERE id = ? AND role = 'hr'",
-                         (key_id,)).fetchone()
-        if row is None:
+    with _lock, _connect() as c:
+        cur = c.execute("UPDATE guest_keys SET revoked_at = NULL WHERE id = ? AND role = 'hr'",
+                        (key_id,))
+        if cur.rowcount == 0:
             return False
         c.execute("DELETE FROM key_run_units WHERE key_id = ?", (key_id,))
-        c.commit()
         return True
 
 
@@ -1170,12 +1166,15 @@ def create_access_request(email: str, email_norm: str, note: str,
     post of the public form, which anyone can fill in with any address, must
     not turn a verified request back into one that mints a guest key.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
+        # Each way in has its own queue, so filling the public form cannot
+        # close Google sign-up, or the other way round.
         pending = c.execute(
-            "SELECT COUNT(*) FROM access_requests WHERE status = 'pending'"
+            "SELECT COUNT(*) FROM access_requests WHERE status = 'pending' AND via = ?", (via,)
         ).fetchone()[0]
-        total = c.execute("SELECT COUNT(*) FROM access_requests").fetchone()[0]
+        total = c.execute(
+            "SELECT COUNT(*) FROM access_requests WHERE via = ?", (via,)
+        ).fetchone()[0]
         existing = c.execute(
             "SELECT id FROM access_requests WHERE email_norm = ?", (email_norm,)
         ).fetchone()
@@ -1195,7 +1194,6 @@ def create_access_request(email: str, email_norm: str, note: str,
                  WHERE access_requests.status = 'pending'""",
             (email[:254], email_norm, (note or "")[:280], _now(), via),
         )
-        c.commit()
         return "ok", is_new
 
 
@@ -1216,11 +1214,9 @@ def get_access_request(req_id: int) -> dict | None:
 def decide_access_request(req_id: int, status: str) -> bool:
     if status not in ("approved", "denied"):
         raise ValueError(f"unknown decision: {status!r}")
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute("UPDATE access_requests SET status = ?, decided_at = ? WHERE id = ?",
                         (status, _now(), req_id))
-        c.commit()
         return cur.rowcount > 0
 
 
@@ -1232,14 +1228,12 @@ def reopen_access_request(req_id: int) -> bool:
     pending-only conflict clause, and return the same cheerful response while
     the operator never sees them again.
     """
-    with _lock:
-        c = _connect()
+    with _lock, _connect() as c:
         cur = c.execute(
             "UPDATE access_requests SET status = 'pending', decided_at = NULL "
             "WHERE id = ? AND status = 'denied'",
             (req_id,),
         )
-        c.commit()
         return cur.rowcount > 0
 
 
@@ -1297,8 +1291,7 @@ def save_research_run(ticker: str, mode: str, tier: str,
     list_research_runs()'s use, identically.
     """
     ticker = validate_ticker(ticker)
-    with _lock:
-        conn = _connect()
+    with _lock, _connect() as conn:
         cur = conn.execute(
             "INSERT INTO research_runs (ticker, mode, tier, guest_key_id, payload, created_at) "
             "VALUES (?,?,?,?,?,?)",
@@ -1314,7 +1307,16 @@ def save_research_run(ticker: str, mode: str, tier: str,
                )""",
             (ticker, tier, guest_key_id, RESEARCH_HISTORY_LIMIT),
         )
-        conn.commit()
+        if guest_key_id is not None:
+            conn.execute(
+                """DELETE FROM research_runs WHERE id IN (
+                       SELECT id FROM research_runs
+                       WHERE tier = ? AND guest_key_id = ?
+                       ORDER BY created_at DESC, id DESC
+                       LIMIT -1 OFFSET ?
+                   )""",
+                (tier, guest_key_id, RESEARCH_TOTAL_LIMIT),
+            )
         return new_id
 
 

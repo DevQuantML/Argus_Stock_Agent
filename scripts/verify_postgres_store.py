@@ -109,7 +109,7 @@ def _reset_schema():
     conn = store._connect()
     with conn.cursor() as cur:
         cur.execute(
-            "DROP TABLE IF EXISTS research_runs, guest_key_uses, guest_keys, "
+            "DROP TABLE IF EXISTS research_runs, guest_key_uses, key_run_units, guest_keys, "
             "sessions, access_requests, watchlist, positions, profile, "
             "outlook, meta CASCADE"
         )
@@ -229,6 +229,80 @@ def main():
     check("...but it appears in that guest's own scoped history",
           any(r["payload"].get("i") == "guest-run" for r in guest_runs), True)
 
+    section("saved runs — a guest or preview key keeps at most 100 in total")
+
+    def saved(tier, key):
+        return [r["ticker"] for r in store._rows(
+            "SELECT ticker FROM research_runs WHERE tier = %s "
+            "AND guest_key_id IS NOT DISTINCT FROM %s ORDER BY id", (tier, key))]
+
+    many_id, _, _ = store.create_guest_key("pg-many")
+    for i in range(105):
+        store.save_research_run(f"T{i}", "model_court", "guest", many_id, {})
+    kept = saved("guest", many_id)
+    check("the total is capped across tickers", len(kept), 100)
+    check("...keeping the newest", (kept[:1], kept[-1:]), (["T5"], ["T104"]))
+    before_owner = len(saved("owner", None))
+    for i in range(105):
+        store.save_research_run(f"OW{i}", "synthesis", "owner", None, {})
+    check("the owner has no total limit", len(saved("owner", None)) - before_owner, 105)
+
+    section("preview runs — two server copies cannot allow a sixth")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("store_second", store.__file__)
+    second = importlib.util.module_from_spec(spec)     # own lock, own connection
+    spec.loader.exec_module(second)
+    second._connect()
+    over = 0
+    for n in range(20):
+        hid = store.find_or_create_derived_key(f"hr_race_{n}")["id"]
+        for t in "ABCD":
+            store.consume_run_unit(hid, t, "court", "court")
+        gate = threading.Barrier(2)
+
+        def _race(copy, ticker):
+            gate.wait()
+            copy.consume_run_unit(hid, ticker, "court", "court")
+
+        pair = [threading.Thread(target=_race, args=a) for a in ((store, "E"), (second, "F"))]
+        for t in pair:
+            t.start()
+        for t in pair:
+            t.join()
+        over += store.hr_usage(hid)["runs_used"] > 5
+    check("the fifth run is claimed once in 20 races", over, 0)
+    second._reset_conn()
+
+    section("preview key — reset makes a revoked key usable again")
+    hid = store.find_or_create_derived_key("hr_revoked")["id"]
+    store.revoke_all_guest_access()
+    check("CONTROL: revoked", store.hr_usage(hid)["revoked"], True)
+    check("reset succeeds", store.reset_hr_budget(hid), True)
+    check("...and lifts the revocation", store.hr_usage(hid)["revoked"], False)
+    gid, graw, _ = store.create_guest_key("pg-dead")
+    store.revoke_guest_key(gid)
+    check("reset refuses a guest key", store.reset_hr_budget(gid), False)
+    check("...which stays revoked", store.guest_key_for(graw)["dead"], "revoked")
+
+    section("access requests — the form and Google queues are counted separately")
+
+    def ask(who, via):
+        return store.create_access_request(f"{who}@q.example", f"{who}@q.example", "", via=via)[0]
+
+    real_limits = store._MAX_PENDING, store._MAX_REQUESTS
+    try:
+        for limit, name in (("_MAX_PENDING", "waiting"), ("_MAX_REQUESTS", "total")):
+            for full, free in (("form", "google"), ("google", "form")):
+                store._exec("DELETE FROM access_requests")
+                store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+                setattr(store, limit, 2)
+                got = [ask(f"{full}{i}", full) for i in range(3)]
+                check(f"the {full} queue closes at its {name} limit", got, ["ok", "ok", "closed"])
+                check(f"...and the {free} queue stays open", ask(f"{free}0", free), "ok")
+    finally:
+        store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+        store._exec("DELETE FROM access_requests")
+
     # ── Access requests — anti-enumeration ──────────────────────────────
     section("a database that goes to sleep by itself — the next visitor sees no error")
     store.upsert_position("SLEEP", {"shares": 1, "avg_cost": 2})
@@ -317,7 +391,7 @@ finally:
             conn = store._connect()
             with conn.cursor() as cur:
                 cur.execute(
-                    "DROP TABLE IF EXISTS research_runs, guest_key_uses, guest_keys, "
+                    "DROP TABLE IF EXISTS research_runs, guest_key_uses, key_run_units, guest_keys, "
                     "sessions, access_requests, watchlist, positions, profile, "
                     "outlook, meta CASCADE"
                 )
