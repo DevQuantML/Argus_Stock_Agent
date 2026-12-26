@@ -947,6 +947,16 @@ def research_calls():
     notice = "Generated without live web search"
     asks = re.compile(r"(?i)search the web|search across|web[- ]sourced|(?:live|recent) web search"
                       r"|search congressional|from web search|cite (?:specific )?dates and figures(?! only)")
+    # What the notice says not to invent, as the formats for a searching provider ask for it.
+    wants = re.compile(r"(?i)name the date|upside/downside|what changed recently|be specific with dates"
+                       r"|the one event that will|specific evidence|question with [\w -]*evidence|current context"
+                       r"|with the period|with periods|growth rates|who pays them|launched recently"
+                       r"|announced collaborations|trading activity|buy or sell|size band|filing date"
+                       r"|heaviest political|name the officials|dates where known|evidence behind it"
+                       r"|form 4|13f|options positioning|unusual flow|insider selling|two independent sources"
+                       r"|underpriced fact|losing share|at \$\[price level\]")
+    about = re.compile(r"(?s)IMPORTANT: You do not have live web access.*?Do NOT invent [^.]*\.\n")
+    headings = re.compile(r"(?m)^## .*$")
     runs = [(f"{m} section", lambda m=m: pr.run_research_module("AAPL", m, override=byok)) for m in MODULES]
     runs += [("report section with a question",
               lambda: pr.run_research_module("AAPL", "report", "is it cheap?", override=byok)),
@@ -964,6 +974,15 @@ def research_calls():
         check(f"groq, {label}: is not asked to search", asks.findall(rest), [])
         check(f"CONTROL: perplexity, {label}: no notice, and asked to search",
               (notice in prompts["perplexity"], bool(asks.search(prompts["perplexity"]))), (False, True))
+        check(f"groq, {label}: asks for nothing the notice says not to invent",
+              wants.findall(about.sub("", prompts["groq"])), [])
+        check(f"CONTROL: perplexity, {label}: is asked for it", bool(wants.search(prompts["perplexity"])), True)
+        check(f"{label}: the same headings for both",
+              headings.findall(prompts["groq"]), headings.findall(prompts["perplexity"]))
+        if label == "policy section":
+            check("groq, policy section: every part knows that no filing data was retrieved",
+                  ["no filing data was retrieved" in part.lower()
+                   for part in headings.split(about.sub("", prompts["groq"]))[1:]], [True] * 4)
 
     # ── 13. No price, no paid call ─────────────────────────────────────────
     fresh()
