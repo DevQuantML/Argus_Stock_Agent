@@ -23,6 +23,7 @@ Run:  python scripts/verify_hardening.py
 import os
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,38 +139,38 @@ def main():
     api._rate_limit_store.clear()
 
     # ── A busy site: forget the longest-unused visitor, refuse nobody new ──
-    section_cap = 5
+    small_cap = 5
     real_cap, real_time, real_interval = (api._RATE_LIMIT_IP_CAP, api.time,
                                           sys.getswitchinterval())
-    api._RATE_LIMIT_IP_CAP = section_cap
+    api._RATE_LIMIT_IP_CAP = small_cap
     try:
         api._rate_limit_store.clear()
-        for i in range(section_cap):
+        for i in range(small_cap):
             api._check_rate_limit(f"old-{i}", "market", 30, 60)
         check("with the store full, a new visitor is allowed",
               api._check_rate_limit("newcomer", "market", 30, 60), True)
-        for i in range(section_cap * 3):
+        for i in range(small_cap * 3):
             api._check_rate_limit(f"more-{i}", "market", 30, 60)
         check("the store never holds more than the cap",
-              len(api._rate_limit_store), section_cap)
+              len(api._rate_limit_store), small_cap)
 
         api._rate_limit_store.clear()
         for _ in range(3):
             api._check_rate_limit("greedy", "market", 3, 60)
         answers = []
-        for i in range(section_cap * 3):
+        for i in range(small_cap * 3):
             api._check_rate_limit(f"passer-{i}", "market", 3, 60)
             answers.append(api._check_rate_limit("greedy", "market", 3, 60))
         check("a visitor over their limit who keeps asking stays refused",
-              answers, [False] * (section_cap * 3))
+              answers, [False] * (small_cap * 3))
 
         api._rate_limit_store.clear()
         for _ in range(5):
             api._check_rate_limit("form-filler", "signup", 5, 3600)
-        for i in range(section_cap - 1):
+        for i in range(small_cap - 1):
             api._check_rate_limit(f"quiet-{i}", "market", 30, 60)
         api.time = SimpleNamespace(time=lambda: real_time.time() + 120)
-        for i in range(section_cap - 1):
+        for i in range(small_cap - 1):
             api._check_rate_limit(f"quiet-{i}", "market", 30, 60)
         check("a used-up hour-long sign-up count outlives other one-minute counts",
               api._check_rate_limit("form-filler", "signup", 5, 3600), False)
@@ -185,17 +186,53 @@ def main():
                 allowed = sum(pool.map(ask, range(8)))
         except Exception as exc:  # noqa: BLE001 — a raise is the failure
             allowed = type(exc).__name__
-        sys.setswitchinterval(real_interval)
         check("8 threads on one key are allowed exactly the limit", allowed, 100)
 
         api._auth_fail_store.clear()
         sizes = []
-        for i in range(section_cap * 3):
+        for i in range(small_cap * 3):
             api._record_auth_failure(SimpleNamespace(
                 headers={}, client=SimpleNamespace(host=f"198.51.100.{i}")))
             sizes.append(len(api._auth_fail_store))
         check("the failed sign-in store never holds more than the cap",
-              max(sizes), section_cap)
+              max(sizes), small_cap)
+
+        def signer(host):
+            return SimpleNamespace(headers={}, client=SimpleNamespace(host=host))
+
+        def locked_out(host):
+            api._auth_fail_store.clear()
+            for _ in range(api._AUTH_FAIL_MAX):
+                api._record_auth_failure(signer(host))
+            return signer(host)
+
+        locked = locked_out("203.0.113.1")
+        done = threading.Event()
+        def keep_failing():
+            while not done.is_set():
+                api._record_auth_failure(locked)
+        writer = threading.Thread(target=keep_failing)
+        writer.start()
+        try:
+            missed = sum(not api._auth_failures_exceeded(locked) for _ in range(3000))
+        finally:
+            done.set()
+            writer.join()
+        check("a locked-out visitor is seen as such while failures are recorded",
+              missed, 0)
+
+        locked = locked_out("203.0.113.2")
+        answers = []
+        for i in range(small_cap * 3):
+            api._record_auth_failure(signer(f"198.51.100.{i}"))
+            answers.append(api._auth_failures_exceeded(locked))
+        check("a locked-out visitor who keeps asking stays locked out",
+              answers, [True] * (small_cap * 3))
+
+        api._auth_fail_store.clear()
+        api._auth_failures_exceeded(signer("203.0.113.3"))
+        check("checking a visitor with no failures stores nothing",
+              api._auth_fail_store, {})
     finally:
         api._RATE_LIMIT_IP_CAP, api.time = real_cap, real_time
         sys.setswitchinterval(real_interval)

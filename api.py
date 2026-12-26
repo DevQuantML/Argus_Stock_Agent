@@ -571,9 +571,17 @@ def _auth_fail_buckets(request: Request) -> tuple[tuple[str, int], ...]:
 def _auth_failures_exceeded(request: Request) -> bool:
     """True when this visitor, or everyone at this socket peer together, has
     burned through the failed-unlock budget."""
-    cutoff = time.time() - _AUTH_FAIL_WINDOW
-    return any(sum(t > cutoff for t in _auth_fail_store.get(key, ())) >= limit
-               for key, limit in _auth_fail_buckets(request))
+    now = time.time()
+    exceeded = False
+    # Locked, because _recent_hits takes a key out before putting it back.
+    with _limiter_lock:
+        for key, limit in _auth_fail_buckets(request):
+            # Asking counts as use, so a locked-out visitor is not forgotten.
+            # Only keys already there: a check alone stores nothing.
+            if key in _auth_fail_store:
+                hits = _recent_hits(_auth_fail_store, key, _AUTH_FAIL_WINDOW, now)
+                exceeded = exceeded or len(hits) >= limit
+    return exceeded
 
 
 def _record_auth_failure(request: Request) -> None:
