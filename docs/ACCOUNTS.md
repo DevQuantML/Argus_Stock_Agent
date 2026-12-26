@@ -61,10 +61,12 @@ the last 100 research runs.
 
 ## 4. Before you open it to everyone
 
-- Keep the database running all the time. Every sign-in needs it, so with
-  `DB_AUTOSLEEP=1` a customer can wait minutes for their first page.
-- Turn on database backups, and decide how long they are kept. DELETE MY ACCOUNT
-  erases the live copy at once; backups lose it when they expire.
+- Every sign-in needs the database, so with `DB_AUTOSLEEP=1` a customer can wait
+  ten minutes for their first page. Move to Neon first, which wakes in under a
+  second: [`DATABASE.md`](DATABASE.md).
+- Arrange database backups (Neon's free plan keeps only six hours), and decide how
+  long they are kept. DELETE MY ACCOUNT erases the live copy at once; backups lose
+  it when they expire.
 - Publish terms and a privacy page. The in-app wording is in
   `static/js/copy.js`; if you store or send anything new, update it there.
 
