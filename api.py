@@ -92,6 +92,7 @@ from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
 from tools.perplexity_research import (
     _PROVIDER_REASON_TEXT,
+    _SYNTH_CAPS,
     run_demo,
     run_model_court,
     run_perplexity_research,
@@ -1350,8 +1351,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
 class SynthesisBody(BaseModel):
     """Module outputs posted back for the final stitched verdict.
 
-    Capped here as a request-size guard; run_synthesis truncates again per
-    module before building the prompt.
+    Capped here as a request-size guard; the routes cut each one to
+    _SYNTH_CAPS as they fence it.
     """
     report:   str = Field(default="", max_length=24000)
     context:  str = Field(default="", max_length=24000)
@@ -1611,7 +1612,7 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     # Applied for every tier, not just guests: it costs the operator nothing and
     # a guard that only runs for some callers is a guard waiting to be bypassed.
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 
@@ -1880,7 +1881,7 @@ def api_byok_synthesis(
         return bad
 
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 

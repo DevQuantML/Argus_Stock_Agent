@@ -632,7 +632,7 @@ def main():
           "<<<END:MODULE_REPORT>>>" in hostile, True)
     src = (ROOT / "api.py").read_text(encoding="utf-8")
     check("api_research_synthesis fences the body before run_synthesis",
-          "sanitize_prompt_text(v, label=f\"MODULE_{k.upper()}\")" in src, True)
+          "sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f\"MODULE_{k.upper()}\")" in src, True)
 
     # ── Public metadata ────────────────────────────────────────────────────
     section("/api/meta serves the framework but never the book")
