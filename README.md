@@ -317,7 +317,8 @@ By default everything — positions, sessions, guest keys, research history —
 lives in one local SQLite file. Nothing to configure. For a stateless cloud
 deploy (Cloud Run, Railway, etc.), set `DATABASE_URL` to a Postgres connection
 string instead and Argus switches storage backends automatically — same
-routes, same behaviour.
+routes, same behaviour. [Neon](https://neon.com)'s free plan works; to move an
+existing database there, follow [`docs/DATABASE.md`](docs/DATABASE.md).
 
 ### The keys — don't confuse them
 
@@ -427,6 +428,7 @@ python scripts/verify_accounts.py         # Google sign-in, and that no customer
 python scripts/verify_onboarding.py       # the setup wizard, and what /health is allowed to leak
 python scripts/verify_byok_visitor.py     # anonymous BYOK research + Model Court, both hardened
 python scripts/verify_postgres_store.py   # only if you're running the Postgres backend
+python scripts/verify_copy_database.py    # moving that backend to another host loses nothing
 ```
 
 These live in the repo deliberately. A verification you cannot re-run is a rumour.

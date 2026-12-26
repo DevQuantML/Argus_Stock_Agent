@@ -51,7 +51,7 @@ accounts.py                   customers who sign in with Google: their users, se
                                and UserBook are the only way a route reaches a book
 db_power.py                   OPT-IN: start/stop the Cloud SQL instance (sleep when idle,
                               wake on demand) via the Admin API; stdlib only
-store_postgres.py             Cloud SQL sibling of store.py, same public
+store_postgres.py             Postgres sibling of store.py, same public
                               surface, only reached when DATABASE_URL is set
                               (Cloud Run deploy) — see the sys.modules gotcha
                               below
@@ -71,8 +71,10 @@ tools/hr_key.py               derives the HR preview key from AGENT_SECRET (no s
 tools/setup_wizard.py         guided .env key setup — python main.py setup
 static/                       frontend — index.html, style.css, js/*.js (ES modules)
 scripts/verify_*.py           free harnesses — run before any PR
+scripts/copy_database.py      copies one ARGUS Postgres into another, empty one: all or nothing
 docs/HANDOFF.md               design decisions, open items, verification log
 docs/ACCOUNTS.md              turning on Google sign-in, approving and suspending customers
+docs/DATABASE.md              moving the live database from Cloud SQL to Neon's free plan
 docs/SETUP.md                 bring-your-own-key walkthrough — Groq (free) / Perplexity (paid)
 ```
 
@@ -1084,6 +1086,8 @@ scripts/verify_onboarding.py      the setup wizard's .env writer, and what /heal
 scripts/verify_postgres_store.py  store_postgres.py against a REAL local Postgres — the one
                                    harness here that needs a database running, not free-as-in-
                                    zero-setup; skips cleanly (exit 0) if none is reachable
+scripts/verify_copy_database.py   copy_database.py moves everything or nothing (needs a Postgres,
+                                   like the one above)
 scripts/verify_byok_visitor.py    anonymous self-funded research: opt-in, key-scoped, never persisted;
                                    also Model Court: session gate, dual-key, graceful degradation
 ```
@@ -1160,6 +1164,27 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   so the old single count of 10 let one stranger lock everyone out. The shared
   count is still there because it is the one a caller cannot forge.
 
+## The Postgres connection
+
+`store_postgres.py` holds one connection, shared by every request behind `_lock`.
+Whoever waits on the database makes everybody wait.
+
+- **The host may close it between two requests.** Neon does after 5 idle minutes,
+  Cloud SQL when `DB_AUTOSLEEP` stops it. A connection idle for 20 s is checked
+  before use, on every host. Without that, the first visitor after a quiet spell
+  gets an error.
+- **Every wait has a limit** (`_LIMITS`): 5 s to connect, 3 s for a network that
+  has gone silent. With no limit on the second, a connection dropped without a
+  goodbye was still stuck two minutes later, with the whole site behind it.
+- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`,
+  on purpose: Cloud Run then keeps the previous revision serving, so a mistyped
+  `DATABASE_URL` cannot take the site down.
+- **Signed-out visitors never touch the database**, so an open tab cannot use up a
+  free plan's hours. `verify_db_power.py` checks it. A new public route that reads
+  the database breaks that.
+- **`psycopg2.ProgrammingError` on connect quotes the whole address, password
+  included.** Never log or print it.
+
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 
 Off unless `DB_AUTOSLEEP=1` **and** `DB_AUTOSLEEP_INSTANCE` are set. Everything
@@ -1188,7 +1213,5 @@ below is inert otherwise, and `store.py` (SQLite) is untouched.
 - **Activity marker**: `meta.last_active`, written inside normal transactions
   at most once a minute. `idle_probe()` reads it without writing, so the check
   never counts as activity.
-- **One shared connection** is re-validated after 20 s idle and dropped when
-  the server has gone, so a stop/start never leaves a dead socket behind.
 - **Undo, any time:** set the instance's activation policy back to `ALWAYS`
   (console: Cloud SQL -> argus-db -> Start), then unset `DB_AUTOSLEEP`.
