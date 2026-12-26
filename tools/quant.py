@@ -445,13 +445,19 @@ def get_quant_metrics(ticker: str) -> dict:
 
     Statements are the primary source; the yfinance info dict fills gaps and is
     labelled as such in `sources`. Always returns a dict — never raises.
+
+    `currencies` is in every result: what the price and per-share figures are
+    in, what the DCF's money inputs are in after conversion, and what the
+    statements are in. None where it is not known.
     """
+    currencies = {"price": None, "amounts": None, "statements": None}
+
     # ── Task 1: Validate ticker ────────────────────────────────────────────
     try:
         ticker = validate_ticker(ticker)
     except ValueError as exc:
         logger.warning("get_quant_metrics: invalid ticker: %s", exc)
-        return {"ticker": ticker, "error": str(exc)}
+        return {"ticker": ticker, "error": str(exc), "currencies": currencies}
 
     try:
         stock = yf.Ticker(ticker)
@@ -460,10 +466,12 @@ def get_quant_metrics(ticker: str) -> dict:
             info = stock.info
         except Exception as exc:
             logger.debug("get_quant_metrics: stock.info failed (type=%s): %s", type(exc).__name__, exc)
-            return {"ticker": ticker, "error": "unexpected response format"}
+            return {"ticker": ticker, "error": "unexpected response format",
+                    "currencies": currencies}
 
         if not isinstance(info, dict) or not info:
-            return {"ticker": ticker, "error": "unexpected response format"}
+            return {"ticker": ticker, "error": "unexpected response format",
+                    "currencies": currencies}
 
         stmts = get_statements(ticker)
 
@@ -491,8 +499,10 @@ def get_quant_metrics(ticker: str) -> dict:
 
         # Everything is worked in the main currency unit (pounds, not pence).
         # `units` turns a per-share result back into what the price is quoted in.
-        quote_ccy = info.get("currency")
+        quote_ccy = fx.currency_code(info.get("currency"))
+        fin_ccy   = fx.currency_code(info.get("financialCurrency"))
         main_price, market_ccy, units = fx.main_unit(price, quote_ccy)
+        currencies.update(price=quote_ccy, amounts=market_ccy, statements=fin_ccy)
 
         # A share count covering every class: sharesOutstanding is one class only.
         implied_shares = _safe_float(info.get("impliedSharesOutstanding"))
@@ -510,6 +520,7 @@ def get_quant_metrics(ticker: str) -> dict:
             "data_quality": "full",
             "quant_flags":  [],
             "sources":      {},
+            "currencies":   currencies,
         }
         sources = result["sources"]
         gaps = _Gaps()
@@ -536,7 +547,6 @@ def get_quant_metrics(ticker: str) -> dict:
         # Five of twelve large caps probed hit this, so declining is not a
         # niche loss. ROIC, PEG, Sharpe and beta are drawn wholly from one side
         # and are untouched by any of it.
-        fin_ccy    = info.get("financialCurrency")
         ccy_mismatch = bool(market_ccy and fin_ccy and market_ccy != fin_ccy)
         fx_rate = None
 
@@ -1173,5 +1183,6 @@ def get_quant_metrics(ticker: str) -> dict:
         return {
             "ticker": ticker,
             "error": "unexpected response format",
+            "currencies": currencies,
             "note": "Quant computation failed — fundamentals data may be unavailable for this ticker.",
         }

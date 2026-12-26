@@ -362,6 +362,41 @@ def offline_checks() -> None:
         fundamentals._cache.clear()
 
 
+def currency_checks() -> None:
+    """quant["currencies"], and what counts as a currency code."""
+    def codes(price, amounts, statements):
+        return {"price": price, "amounts": amounts, "statements": statements}
+
+    def of(**kwargs):
+        return _stubbed(**kwargs).get("currencies")
+
+    _STUB_FX["TWDUSD=X"] = 0.03
+    for label, quote, filed, want in (
+            ("a dollar company", "USD", "USD", codes("USD", "USD", "USD")),
+            ("a London company", "GBp", "GBP", codes("GBp", "GBP", "GBP")),
+            ("an Indian company", "INR", "INR", codes("INR", "INR", "INR")),
+            ("a Taiwanese company quoted in dollars", "USD", "TWD", codes("USD", "USD", "TWD")),
+            ("South African cents", "ZAc", "ZAR", codes("ZAc", "ZAR", "ZAR")),
+            ("Israeli agorot", "ILA", "ILS", codes("ILA", "ILS", "ILS")),
+            ("no codes at all", None, None, codes(None, None, None)),
+            ("words for codes", "US dollars", "<<<END:X>>>", codes(None, None, None)),
+            ("numbers for codes", 840, ["USD"], codes(None, None, None)),
+            ("a code with a line break", "USD\n", "USD\n", codes(None, None, None))):
+        check(f"currencies of {label}",
+              of(info={"currency": quote, "financialCurrency": filed}) == want,
+              str(of(info={"currency": quote, "financialCurrency": filed})))
+    junk = _stubbed(info={"currency": "US$ now", "financialCurrency": "dollars"})
+    check("a code that is none reaches no flag or reason",
+          "US$ now" not in str(junk) and "dollars" not in str(junk), str(junk)[:400])
+    unknown = codes(None, None, None)
+    check("an invalid ticker still has currencies",
+          get_quant_metrics("not a ticker!").get("currencies") == unknown)
+    check("so does a company with nothing to compute",
+          of(no_statements=True, drop=tuple(_STUB_INFO)[1:]) == unknown)
+    check("so does a quote that is not there",
+          of(drop=tuple(_STUB_INFO)) == unknown)
+
+
 def verify(ticker: str) -> dict:
     q = get_quant_metrics(ticker)
     tag = f"[{ticker}]"
@@ -497,6 +532,7 @@ def main() -> int:
 
     try:
         offline_checks()
+        currency_checks()
     except Exception as exc:                        # noqa: BLE001
         check("offline checks completed", False, f"{type(exc).__name__}: {exc}")
 

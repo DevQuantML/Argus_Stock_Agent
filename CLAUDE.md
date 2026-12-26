@@ -63,7 +63,7 @@ tools/quant.py                DCF, ROIC, FCF yield, PEG, Sharpe, Beta (pure Pyth
 tools/fundamentals.py         annual statements with provenance (imported by quant.py)
 tools/fx.py                   currency conversion for foreign-listed names (ADRs)
 tools/stock_data.py           yfinance prices + live-book context
-tools/oil_price.py            Brent futures → macro gate signal
+tools/oil_price.py            Brent futures → macro gate signal; one lookup per 5 minutes
 tools/validator.py            validate_ticker, guard_tool_output, sanitize_question
 tools/xirr.py                 money-weighted return for the portfolio analytics route
 tools/notify.py               best-effort Telegram push (access-request alerts)
@@ -608,7 +608,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   routes.** yfinance does not error on a bogus symbol, so a null `price` is the
   only reliable "no such ticker" signal.
 - **`/health` always returns 200**, never 500 — cloud platforms treat a 500
-  health check as a dead instance. Status lives in the body.
+  health check as a dead instance. Status lives in the body. It has no rate
+  limit, so `get_brent_price()` asks Yahoo once for everybody: a price is kept
+  300 s, a failed lookup 30 s, and callers arriving meanwhile wait for it.
 - Quant metrics are conditionally present. Every one of them — computed or
   not — has an entry in `quant["metric_status"]`. A metric that did not
   compute carries a `nature`, a `reason` and a `resolves`, and the frontend
@@ -627,6 +629,11 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   from the same yfinance feed and FCF yield and DCF are computed on the
   trading-currency figures. ROIC stays in the reporting currency because both
   its inputs come off the same statements — do not convert it.
+- **Every amount in a prompt names its own currency**, through `_money()`: `$`
+  for US dollars only, the code for others, nothing when unknown. Per-share
+  figures and the holding's cost, stop and trim are in the quote's currency
+  (`GBp` included), the rest follow `quant["currencies"]`, Brent is dollars.
+  Codes pass `fx.currency_code()` on the way in from Yahoo.
 - **Banks and insurance carriers decline the cash-flow metrics, and not
   because the feed is short.** Two different tells, both gated on
   `info["sector"] == "Financial Services"` — the sector alone would be far too
@@ -736,7 +743,7 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   `POST /api/portfolio/outlook` — ~$0.06 a call with no budget concept at all.
   **Never reintroduce a bare-boolean credential check.** `require_owner` guards
   three kinds of route — the five book-mutating ones, the two unbudgeted paid
-  ones, and the whole `/api/admin/*` surface (seven routes) — and answers a
+  ones, and the whole `/api/admin/*` surface — and answers a
   guest with **403, not 401** — a 401 sends the frontend to the unlock screen and
   asks a guest for an owner secret they were never given.
 - **The guest budget is per-module, and the PRIMARY KEY is the lock.** A dive is
