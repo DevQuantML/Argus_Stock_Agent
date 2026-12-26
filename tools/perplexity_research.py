@@ -137,7 +137,7 @@ QUANT INTERPRETATION RULES:
 OUTPUT RULES:
 - Be direct. No disclaimers. No hedging.
 - Give verdicts like a confident PM at a long-only fund.
-- Use exact numbers. Cite specific dates and figures from web search.
+- Use exact numbers. Cite dates and figures only from the data given or a source you found.
 - Verdicts must be one of: BUY TRANCHE / ADD / HOLD / WAIT / EXIT"""
 
 
@@ -302,11 +302,18 @@ def _call(prompt: str, model: str = _SONAR_PRO, max_tokens: int = 2000,
             return _fail("empty", True)
 
         cap = _reply_cap(max_tokens)
-        # Not every client reports why it stopped; GeminiNativeClient does not.
+        # Not every client reports why it stopped.
         if getattr(choice, "finish_reason", None) == "length":
             return guard_tool_output(content, max_len=cap - len(_CUT_SHORT)) + _CUT_SHORT
         return guard_tool_output(content, max_len=cap)
 
+    except UnicodeEncodeError:
+        # Raised while the request was being written, so nothing was sent. A
+        # header holds plain characters only, so it is nearly always the key.
+        # Not logged with its message, which quotes the character.
+        reason = "bad_request" if str(getattr(client, "api_key", "")).isascii() else "auth"
+        logger.error("_call: request could not be encoded (reason=%s, model=%s)", reason, model)
+        return _fail(reason, False)
     except ValueError as exc:
         # A reply that is not valid JSON, usually one cut off in transit. The
         # provider answered, so it counts as billed. The message quotes a
@@ -556,12 +563,14 @@ Quant flags:
 {quant_flags_text}"""
 
     # ── Fundamentals section ───────────────────────────────────────────────
-    # The one free-text field from Yahoo: one line, so it cannot pass for a
+    # Yahoo's free text goes in as one short line, so that it cannot pass for a
     # section of the prompt.
-    company = " ".join(str(stock.get("name") or ticker).split())[:120]
+    def one_line(text) -> str:
+        return " ".join(str(text).split())[:120]
+
     stock_block = f"""FUNDAMENTALS (live from Yahoo Finance):
-  Company: {company}
-  Price: ${stock.get('price', 'N/A')} {stock.get('currency', 'USD')}
+  Company: {one_line(stock.get('name') or ticker)}
+  Price: ${stock.get('price', 'N/A')} {one_line(stock.get('currency', 'USD'))}
   Market Cap: {stock.get('market_cap', 'N/A')}
   P/E trailing: {stock.get('pe_trailing', 'N/A')} | P/E forward: {stock.get('pe_forward', 'N/A')}
   P/S: {stock.get('ps_ratio', 'N/A')} | EV/EBITDA: {stock.get('ev_ebitda', 'N/A')}
@@ -569,7 +578,7 @@ Quant flags:
   Gross Margin: {stock.get('gross_margin', 'N/A')} | Operating Margin: {stock.get('operating_margin', 'N/A')}
   52W High: ${stock.get('52w_high', 'N/A')} | 52W Low: ${stock.get('52w_low', 'N/A')}
   % From 52W High: {stock.get('pct_from_52w_high', 'N/A')}%
-  Analyst Target: ${stock.get('analyst_target', 'N/A')} | Rating: {stock.get('analyst_rating', 'N/A')}"""
+  Analyst Target: ${stock.get('analyst_target', 'N/A')} | Rating: {one_line(stock.get('analyst_rating', 'N/A'))}"""
 
     # NOTE: the operator's own book is deliberately NOT part of this string —
     # see _book_block() below, and the "book never rides the cache" comment on
@@ -769,13 +778,16 @@ state the estimated upside/downside — do not just say "watch earnings."]"""
 
 # sanitize_prompt_text()'s own two marker lines.
 _MARKER_LINES_RE = re.compile(r"\A<<<UNTRUSTED:[^<>]*>>>\n|\n<<<END:[^<>]*>>>\Z")
+_DEBATE_CHARS = 1500
 
 
 def _debate_extract(report: str) -> str:
     """The start of the report for the bull and bear prompts, cut and only then
     fenced. A verdict run brings it fenced already, and cutting that would cut
-    off the closing marker."""
-    return sanitize_prompt_text(_MARKER_LINES_RE.sub("", report), max_len=1500, label="REPORT")
+    off the closing marker. Cut here because this cut is meant: the sanitiser's
+    own logs a warning."""
+    start = _MARKER_LINES_RE.sub("", report)[:_DEBATE_CHARS]
+    return sanitize_prompt_text(start, max_len=_DEBATE_CHARS, label="REPORT")
 
 
 def _bull_prompt(ticker: str, report: str, quant: dict) -> str:
@@ -896,7 +908,7 @@ data. The value is in the relationships between these, not in any one of them.
 Write in this exact format:
 
 ## CROSS-SOURCE SIGNALS
-[4 bullet points. Each must combine at least two independent sources into one observation — e.g. insider selling alongside a supplier guidance cut. Cite dates and figures.]
+[4 bullet points. Each must combine at least two independent sources into one observation — e.g. insider selling alongside a supplier guidance cut.{" Cite dates and figures." if live else ""}]
 
 ## HIDDEN RELATIONSHIPS
 [3 bullet points on connections a single-source screen would miss: supplier or customer dependencies, correlated names, second-order exposure to a policy or commodity.]
@@ -1248,8 +1260,10 @@ def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None =
                      client=client, extra_body=extra_body)
         bear = _call(_bear_prompt(ticker, report, quant), model=debate_model, max_tokens=400,
                      client=client, extra_body=extra_body)
+        missing = "generation failed."
     else:
         bull = bear = ""
+        missing = "unavailable — the research brief module was not run."
 
     return {
         "ticker":    ticker,
@@ -1257,8 +1271,8 @@ def run_synthesis(ticker: str, modules: dict, override: tuple[str, str] | None =
         "timestamp": datetime.now().isoformat(),
         "provider":  provider,
         "synthesis": synthesis,
-        "bull_case": bull or "Bull case unavailable — the research brief module was not run.",
-        "bear_case": bear or "Bear case unavailable — the research brief module was not run.",
+        "bull_case": bull or f"Bull case {missing}",
+        "bear_case": bear or f"Bear case {missing}",
     }
 
 

@@ -24,10 +24,11 @@ Why an adapter rather than a second code path
     client.chat.completions.create(model=…, messages=…, max_tokens=…,
                                    extra_body=…).choices[0].message.content
 
+(plus `.choices[0].finish_reason`, to tell a finished answer from a cut one).
 Every provider reaches it through that one shape. Rather than branch `_call()`
 on provider name — which would put a provider-specific `if` in the single
 function every research call in the app funnels through — this exposes the
-same three attributes and translates underneath. `_get_provider()` hands back
+same attributes and translates underneath. `_get_provider()` hands back
 one of these instead of an `OpenAI` client for Gemini, and **every existing
 call site is unchanged**.
 
@@ -44,6 +45,7 @@ The API key travels in the `x-goog-api-key` header, never the URL — a URL
 would land the caller's key in logs and proxies. It is never logged here.
 """
 
+import http.client
 import json
 import logging
 import urllib.error
@@ -66,10 +68,11 @@ class _Message:
 
 
 class _Choice:
-    __slots__ = ("message",)
+    __slots__ = ("message", "finish_reason")
 
-    def __init__(self, content):
+    def __init__(self, content, finish_reason=None):
         self.message = _Message(content)
+        self.finish_reason = finish_reason
 
 
 class _Response:
@@ -82,8 +85,8 @@ class _Response:
 
     __slots__ = ("choices", "search_queries", "sources")
 
-    def __init__(self, content, search_queries=None, sources=None):
-        self.choices = [_Choice(content)] if content is not None else []
+    def __init__(self, content, search_queries=None, sources=None, finish_reason=None):
+        self.choices = [_Choice(content, finish_reason)] if content is not None else []
         self.search_queries = search_queries or []
         self.sources = sources or []
 
@@ -186,6 +189,10 @@ def _post(url, payload, api_key):
         raise RuntimeError(f"Network error contacting Gemini: {reason}") from None
     except TimeoutError:
         raise RuntimeError(f"Request timed out after {_TIMEOUT_S}s") from None
+    except http.client.HTTPException as exc:
+        # Cut off in transit. Its text counts bytes ("401 bytes read"), which
+        # _call()'s classifier would read as a status code.
+        raise RuntimeError(f"Gemini's reply could not be read ({type(exc).__name__})") from None
 
 
 def _parse(data):
@@ -222,4 +229,6 @@ def _parse(data):
         lines = "\n".join(f"- [{title}]({uri})" for title, uri in sources)
         text = f"{text}\n\n**Sources**\n{lines}"
 
-    return _Response(text, search_queries=queries, sources=sources)
+    # The one reason _call() reads, under the name the OpenAI library gives it.
+    finish = "length" if first.get("finishReason") == "MAX_TOKENS" else None
+    return _Response(text, search_queries=queries, sources=sources, finish_reason=finish)

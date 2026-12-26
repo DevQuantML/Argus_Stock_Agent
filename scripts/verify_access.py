@@ -1063,7 +1063,7 @@ def main():
     api._rate_limit_store.clear()  # a clean budget for this section's own calls
 
     saved_synthesis = api.run_synthesis
-    api.run_synthesis = lambda ticker, modules: {
+    api.run_synthesis = lambda ticker, modules, **_kw: {
         "ticker": ticker, "mode": "synthesis", "synthesis": "BUY TRANCHE — stub",
         "bull_case": "b", "bear_case": "b2",
     }

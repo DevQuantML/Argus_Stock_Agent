@@ -122,7 +122,7 @@ don't read.**
 
 `GeminiNativeClient` duck-types only the slice of `openai.OpenAI` that
 `_call()` touches — `.chat.completions.create(…)` →
-`.choices[0].message.content` — so `_get_provider()` swaps it in and **no call
+`.choices[0].message.content` and `.finish_reason` — so `_get_provider()` swaps it in and **no call
 site changes**. Alternatives to that adapter were worse: branching `_call()`
 on provider name puts a vendor `if` in the one function every research call
 funnels through, and `google-genai` would be a new dependency for what is a

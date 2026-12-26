@@ -1533,11 +1533,12 @@ def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict 
     """Return a non-owner caller's stage only when the failure provably cost
     nothing.
 
-    _get_provider() raises before any network call when no provider key is
-    configured, so that specific failure spent $0 and charging a stage for it
-    would be taking an allowance for nothing. Every other failure keeps the
-    stage: the call may already have been billed upstream, and refunding on a
-    mid-flight timeout would hand out unlimited retries of a paid operation.
+    That is what `cost_incurred: False` says: no provider was asked (no price
+    for the ticker, no key configured), or the provider refused before doing
+    any work. Charging a stage for that would be taking an allowance for
+    nothing. Every other failure keeps the stage: the call may already have
+    been billed upstream, and refunding on a mid-flight timeout would hand out
+    unlimited retries of a paid operation.
 
     `ticker` and `mode` are only needed for the HR path — an HR run-unit is
     keyed on (ticker, mode, unit), unlike a guest stage, which is keyed on
@@ -1594,10 +1595,6 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, "synthesis")
-    if gate is not None:
-        return gate
-
     # Fence the posted module text before it reaches a prompt.
     #
     # _synthesis_prompt() interpolates these four fields raw, and run_synthesis
@@ -1617,7 +1614,13 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     }
 
     try:
-        result = run_synthesis(ticker.upper(), fenced)
+        # The book first, as in _module_response().
+        holdings = _holdings(_book(ctx))
+        gate = _budget_gate(ctx, sym, "synthesis")
+        if gate is not None:
+            return gate
+
+        result = run_synthesis(ticker.upper(), fenced, book=holdings)
         if "error" in result:
             _refund_if_free(ctx, sym, "synthesis", result)
             return JSONResponse(
