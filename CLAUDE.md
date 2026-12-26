@@ -61,7 +61,7 @@ tools/gemini_native.py        Gemini's native endpoint wearing the OpenAI client
                                (grounding is impossible via the compat endpoint)
 tools/quant.py                DCF, ROIC, FCF yield, PEG, Sharpe, Beta (pure Python)
 tools/fundamentals.py         annual statements with provenance (imported by quant.py)
-tools/fx.py                   currency conversion for foreign-listed names (ADRs)
+tools/fx.py                   currency conversion: foreign-listed names (ADRs), portfolio totals
 tools/stock_data.py           yfinance prices + live-book context
 tools/oil_price.py            Brent futures → macro gate signal; one lookup per 5 minutes
 tools/validator.py            validate_ticker, guard_tool_output, sanitize_question
@@ -628,7 +628,10 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   NVO/DKK — five of twelve large caps probed). `tools/fx.py` pulls the cross
   from the same yfinance feed and FCF yield and DCF are computed on the
   trading-currency figures. ROIC stays in the reporting currency because both
-  its inputs come off the same statements — do not convert it.
+  its inputs come off the same statements — do not convert it. Portfolio totals
+  are in the main currency every holding shares, else in dollars at today's rate
+  (`fx.one_currency()`); a holding that cannot be converted is in no sum and is
+  named in `totals.left_out`, while its row keeps its own figures.
 - **Every amount in a prompt names its own currency**, through `_money()`: `$`
   for US dollars only, the code for others, nothing when unknown. Per-share
   figures and the holding's cost, stop and trim are in the quote's currency

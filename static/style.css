@@ -1023,7 +1023,7 @@ textarea.inp{resize:vertical;min-height:58px;line-height:1.6;font-family:var(--m
 .rq-st.pending {color:var(--gold);}
 .rq-st.approved{color:var(--green);}
 .rq-st.denied  {color:var(--txt-muted);}
-.gk-dead{opacity:.5;}
+.gk-dead>span{opacity:.5;}   /* not its buttons: they still work */
 .adm-empty{color:var(--txt-muted);font-size:9px;padding:8px 4px;}
 .key-reveal{
   font-family:var(--mono);font-size:11px;letter-spacing:.02em;

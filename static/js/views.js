@@ -754,11 +754,9 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner', holding
     return;
   }
 
-  // Totals strip. It covers the priced holdings only, and names a currency only
-  // when they share one.
+  // Totals strip. The server says what it covers; a figure it could not work
+  // out is null.
   const live = (d.positions || []).filter(p => !p.error);
-  const ccy = ui.sharedCurrency(live);
-  const total = (v) => (live.length ? money(v, ccy) : '—');
   const t = d.totals;
   const strip = el('div', 'pf-strip');
   const cell = (label, value, cls, tip) => {
@@ -771,12 +769,12 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner', holding
   };
   const tone = (n) => (n === null || n === undefined ? '' : n >= 0 ? 'pos' : 'neg');
   strip.append(
-    cell('INVESTED', total(t.invested)),
-    cell('MARKET VALUE', total(t.market_value)),
+    cell('INVESTED', money(t.invested, t.currency)),
+    cell('MARKET VALUE', money(t.market_value, t.currency)),
     cell('UNREALISED P&L',
-      !live.length || t.unrealized_pnl === null ? '—'
-        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl), ccy)}`,
-      live.length ? tone(t.unrealized_pnl) : ''),
+      t.unrealized_pnl === null ? '—'
+        : `${t.unrealized_pnl >= 0 ? '+' : '−'}${money(Math.abs(t.unrealized_pnl), t.currency)}`,
+      tone(t.unrealized_pnl)),
     cell('RETURN', ui.pct(t.unrealized_pnl_pct), tone(t.unrealized_pnl_pct)),
     cell('XIRR',
       d.xirr === null ? 'N/A' : ui.pct(d.xirr),
@@ -785,9 +783,12 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner', holding
   );
   host.appendChild(strip);
 
-  if (d.xirr_note) {
-    const n = el('div', 'pf-note', d.xirr_note);
-    host.appendChild(n);
+  for (const line of [
+    t.converted && "In US dollars at today's exchange rates. Gains or losses from currency moves are not measured.",
+    t.left_out.length && `Not in the totals, because the currency could not be converted: ${t.left_out.join(', ')}`,
+    d.xirr_note,
+  ]) {
+    if (line) host.appendChild(el('div', 'pf-note', line));
   }
 
   // Holdings with weight bars
@@ -807,7 +808,7 @@ export async function renderPortfolio(host, { onOutlook, tier = 'owner', holding
     const fill = el('i');
     fill.style.width = `${((p.weight_pct || 0) / maxW) * 100}%`;
     bar.appendChild(fill);
-    bar.appendChild(el('span', 'pf-w', `${(p.weight_pct ?? 0).toFixed(1)}%`));
+    bar.appendChild(el('span', 'pf-w', ui.pct(p.weight_pct, 1, false)));
     row.appendChild(bar);
 
     row.appendChild(el('div', 'pf-v tabnum', money(p.market_value, p.currency)));
@@ -1021,6 +1022,10 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
 
   // Positions
   host.appendChild(el('div', 'r-head', 'POSITIONS'));
+  if (!ro) {
+    host.appendChild(el('p', 'hint', 'Cost, stop and trim: in the unit the price is quoted in. '
+      + 'London (.L) is pence, not pounds.'));
+  }
   const ptab = el('div', 'ed-tab');
   ptab.appendChild(rowHead(['TICKER', 'SHARES', 'AVG COST', 'BUY DATE', 'STOP', 'TRIM', '']));
   for (const [t, p] of Object.entries(positions)) {

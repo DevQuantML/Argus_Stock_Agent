@@ -337,6 +337,16 @@ def _call(prompt: str, model: str = _SONAR_PRO, max_tokens: int = 2000,
             raw = raw.replace(secret, "***REDACTED***")
         err = raw.lower()
 
+        # From 500 up the answer is a gateway's or a fault at the provider, and
+        # its text can hold any word or number: only the status is read. It may
+        # have come after the work was done, so it counts as billed. A timeout
+        # has no status, because no answer came.
+        said = re.match(r"error code: (\d{3})", err)
+        code = getattr(exc, "status_code", None) or (int(said[1]) if said else 0)
+        if code >= 500:
+            logger.error("_call: the provider answered %s (model=%s): %s", code, model, raw)
+            return _fail("error", True)
+
         if "timeout" in err or "timed out" in err:
             logger.error("_call: request timed out (model=%s): %s", model, raw)
             return _fail("timeout", True)        # may already have been billed
@@ -569,6 +579,12 @@ def _build_context(ticker: str, stock: dict, quant: dict, brent: dict) -> str:
     def per_share(source: dict, key: str) -> str:
         return _money(source.get(key, 'N/A'), ccy)
 
+    # Yahoo divides a value in the trading currency by sales or profit in the
+    # filing currency: 0.365 times sales for TSM.
+    ps_ratio, ev_ebitda = stock.get('ps_ratio', 'N/A'), stock.get('ev_ebitda', 'N/A')
+    if quant.get("currency_mismatch"):
+        ps_ratio = ev_ebitda = 'N/A'
+
     implied = quant.get("dcf_implied_growth_pct")
     implied_line = (
         f"  Implied growth (reverse DCF): {implied}%/yr — what today's price already assumes"
@@ -601,7 +617,7 @@ Quant flags:
   Price: {per_share(stock, 'price')}{' USD' if ccy == 'USD' else ''}
   Market Cap: {market_cap}
   P/E trailing: {stock.get('pe_trailing', 'N/A')} | P/E forward: {stock.get('pe_forward', 'N/A')}
-  P/S: {stock.get('ps_ratio', 'N/A')} | EV/EBITDA: {stock.get('ev_ebitda', 'N/A')}
+  P/S: {ps_ratio} | EV/EBITDA: {ev_ebitda}
   Revenue Growth YoY: {stock.get('revenue_growth_yoy', 'N/A')}
   Gross Margin: {stock.get('gross_margin', 'N/A')} | Operating Margin: {stock.get('operating_margin', 'N/A')}
   52W High: {per_share(stock, '52w_high')} | 52W Low: {per_share(stock, '52w_low')}

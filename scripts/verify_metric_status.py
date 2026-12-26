@@ -179,13 +179,14 @@ def offline_checks() -> None:
     used, _ = _dcf_shares(pence_cap)
     check("[GBp, no implied count] the price is taken in pounds", used == 1e9, f"shares_used={used}")
 
-    # -- prices quoted in hundredths --
-    for quoted, main in (("GBp", "GBP"), ("ZAc", "ZAR"), ("ILA", "ILS")):
+    # -- prices quoted in a small unit --
+    for quoted, main, units in (("GBp", "GBP", 100), ("ZAc", "ZAR", 100), ("ILA", "ILS", 100),
+                                ("KWF", "KWD", 1000)):
         q = _stubbed({"currency": quoted, "financialCurrency": main,
-                      "regularMarketPrice": 10000.0})
+                      "regularMarketPrice": 100.0 * units})
         iv = q.get("dcf_intrinsic_value")
         check(f"[{quoted}] the value is in the price's own unit",
-              iv is not None and abs(iv - value * 100) < 1, f"{iv} vs {value * 100}")
+              iv is not None and abs(iv - value * units) < units / 100, f"{iv} vs {value * units}")
         check(f"[{quoted}] upside is the same as in the main unit",
               q.get("dcf_upside_pct") == upside, f"{q.get('dcf_upside_pct')} vs {upside}")
         grid = q.get("dcf_sensitivity") or []
@@ -213,7 +214,7 @@ def offline_checks() -> None:
           iv is not None and abs(iv - value * 80) < 1, f"{iv} vs {value * 80}")
     check("[GBp, USD statements] FCF yield is converted",
           usd.get("fcf_yield") == round(base.get("fcf_yield") * 0.8, 2), str(usd.get("fcf_yield")))
-    check("FX gives no rate for a hundredth-unit code", fx.rate("GBP", "GBp") is None)
+    check("FX gives no rate for a small-unit code", fx.rate("GBP", "GBp") is None)
 
     # -- debt larger than the value --
     debt = _stubbed(bal={**_STUB_BAL, "Total Debt": [9e11]})

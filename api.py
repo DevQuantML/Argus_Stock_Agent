@@ -88,7 +88,7 @@ import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
 from db_power import DatabaseUnavailable
-from tools import google_login
+from tools import fx, google_login
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
@@ -1261,6 +1261,34 @@ def api_demo(ticker: str):
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
+def _book_totals(priced: dict[str, tuple[float, float, str | None]],
+                 cost_name: str) -> tuple[dict[str, tuple[float, float]], dict]:
+    """Add up holdings given as {ticker: (cost, value, currency it is quoted in)}.
+
+    Returns the (cost, value) each one adds, in the currency of the total, and
+    the totals. A holding that cannot be converted is in neither: `left_out`
+    names it.
+    """
+    currency, factors = fx.one_currency(ccy for _, _, ccy in priced.values())
+    counted = {t: (cost * factors[ccy], value * factors[ccy])
+               for t, (cost, value, ccy) in priced.items() if ccy in factors}
+    cost  = sum(c for c, _ in counted.values())
+    value = sum(v for _, v in counted.values())
+
+    def figure(amount: float) -> float | None:
+        return round(amount, 2) if counted else None     # nothing counted is not zero
+
+    return counted, {
+        cost_name:            figure(cost),
+        "market_value":       figure(value),
+        "unrealized_pnl":     figure(value - cost),
+        "unrealized_pnl_pct": round(((value - cost) / cost) * 100, 2) if cost else None,
+        "currency":  currency,
+        "converted": any(fx.main_unit(None, priced[t][2])[1] != currency for t in counted),
+        "left_out":  [t for t in priced if t not in counted],
+    }
+
+
 @app.get("/api/portfolio")
 def api_portfolio(ctx: AuthCtx = Depends(require_session)):
     """
@@ -1289,9 +1317,7 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
         with ThreadPoolExecutor(max_workers=8) as pool:
             fetched = dict(zip(tickers, pool.map(_fetch, tickers)))
 
-        positions = []
-        cost_basis = 0.0
-        market_value = 0.0
+        positions, priced = [], {}
 
         for ticker in tickers:
             data = fetched.get(ticker) or {"ticker": ticker, "error": "fetch failed"}
@@ -1317,16 +1343,9 @@ def api_portfolio(ctx: AuthCtx = Depends(require_session)):
             shares = cfg.get("shares")
             avg    = cfg.get("avg_cost")
             if price is not None and shares is not None and avg is not None:
-                cost_basis   += shares * avg
-                market_value += shares * price
+                priced[ticker] = (shares * avg, shares * price, data.get("currency"))
 
-        pnl = market_value - cost_basis
-        totals = {
-            "cost_basis":         round(cost_basis, 2),
-            "market_value":       round(market_value, 2),
-            "unrealized_pnl":     round(pnl, 2),
-            "unrealized_pnl_pct": round((pnl / cost_basis) * 100, 2) if cost_basis else None,
-        }
+        _, totals = _book_totals(priced, "cost_basis")
 
         try:
             brent = get_brent_signal()
@@ -2988,12 +3007,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
         with ThreadPoolExecutor(max_workers=8) as pool:
             fetched = dict(zip(tickers, pool.map(_fetch, tickers)))
 
-        rows, invested, value, flows, undated = [], 0.0, 0.0, [], []
-        # Tracked separately: XIRR's closing flow must cover exactly the
-        # positions whose buys are in the flow list. Pairing one position's
-        # cost with the whole book's value produces a wildly inflated rate.
-        dated_value = 0.0
-
+        rows, priced = [], {}
         for t in tickers:
             cfg   = book[t]
             data  = fetched.get(t) or {}
@@ -3005,16 +3019,7 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
                 continue
 
             cost, mkt = sh * avg, sh * price
-            invested += cost
-            value    += mkt
-
-            bd = store.parse_buy_date(cfg.get("buy_date"))
-            if bd:
-                flows.append((bd, -cost))
-                dated_value += mkt
-            else:
-                undated.append(t)
-
+            priced[t] = (cost, mkt, data.get("currency"))
             rows.append({
                 "ticker": t, "name": data.get("name", t), "sector": cfg.get("sector"),
                 "shares": sh, "avg_cost": avg, "price": price,
@@ -3024,18 +3029,34 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
                 "pnl_pct": round(((mkt - cost) / cost) * 100, 2) if cost else None,
             })
 
-        for r in rows:
-            if "market_value" in r:
-                r["weight_pct"] = round((r["market_value"] / value) * 100, 2) if value else None
-                r["contribution_pct"] = round((r["pnl"] / invested) * 100, 2) if invested else None
+        counted, totals = _book_totals(priced, "invested")
+        invested = sum(cost for cost, _ in counted.values())
+        value    = sum(mkt for _, mkt in counted.values())
 
-        pnl = value - invested
-        totals = {
-            "invested":     round(invested, 2),
-            "market_value": round(value, 2),
-            "unrealized_pnl": round(pnl, 2),
-            "unrealized_pnl_pct": round((pnl / invested) * 100, 2) if invested else None,
-        }
+        flows, undated = [], []
+        # Tracked separately: XIRR's closing flow must cover exactly the
+        # positions whose buys are in the flow list. Pairing one position's
+        # cost with the whole book's value produces a wildly inflated rate.
+        dated_value = 0.0
+
+        for r in rows:
+            if r["ticker"] not in priced:
+                continue
+            r["weight_pct"] = r["contribution_pct"] = None
+            if r["ticker"] not in counted:
+                continue
+            cost, mkt = counted[r["ticker"]]
+            if value:
+                r["weight_pct"] = round((mkt / value) * 100, 2)
+            if invested:
+                r["contribution_pct"] = round(((mkt - cost) / invested) * 100, 2)
+
+            bd = store.parse_buy_date(r["buy_date"])
+            if bd:
+                flows.append((bd, -cost))
+                dated_value += mkt
+            else:
+                undated.append(r["ticker"])
 
         rate, note = None, None
         if flows:
@@ -3050,8 +3071,10 @@ def api_portfolio_analytics(ctx: AuthCtx = Depends(require_session)):
                 note = (f"Covers {covered} of {covered + len(undated)} holdings. "
                         f"No buy date for {', '.join(undated)} — add dates in Profile "
                         f"for a whole-portfolio figure.")
-        else:
+        elif undated:
             note = "Not computable — no buy dates recorded. Add them in Profile."
+        else:
+            note = "Not computable — none of the holdings is in the totals."
 
         return {"positions": rows, "totals": totals, "xirr": rate, "xirr_note": note,
                 "undated": undated, "timestamp": datetime.now().isoformat()}
