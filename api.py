@@ -94,6 +94,7 @@ from tools.notify import notify_telegram, start_telegram_reply_listener
 from tools.oil_price import get_brent_price, get_brent_signal
 from tools.perplexity_research import (
     _PROVIDER_REASON_TEXT,
+    _SYNTH_CAPS,
     run_demo,
     run_model_court,
     run_perplexity_research,
@@ -1349,6 +1350,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
         result = run_perplexity_research(ticker, question)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            return result   # nothing worth keeping
         # Best-effort: a history-save failure must never turn a successful
         # research call into a 500 for the caller.
         try:
@@ -1371,8 +1374,8 @@ def api_research(ticker: str, question: str = Query(default=None, max_length=_MA
 class SynthesisBody(BaseModel):
     """Module outputs posted back for the final stitched verdict.
 
-    Capped here as a request-size guard; run_synthesis truncates again per
-    module before building the prompt.
+    Capped here as a request-size guard; the routes cut each one to
+    _SYNTH_CAPS as they fence it.
     """
     report:   StoredText = Field(default="", max_length=24000)
     context:  StoredText = Field(default="", max_length=24000)
@@ -1517,12 +1520,14 @@ def _module_response(ticker: str, module: str, question: str = None,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, module) if ctx else None
-    if gate is not None:
-        return gate
-
     try:
-        result = run_research_module(ticker.upper(), module, question)
+        # The book first: if it cannot be read, no stage has been claimed yet.
+        holdings = _holdings(_book(ctx)) if ctx else None
+        gate = _budget_gate(ctx, sym, module) if ctx else None
+        if gate is not None:
+            return gate
+
+        result = run_research_module(ticker.upper(), module, question, book=holdings)
         # Refund BEFORE the shape check. The no-provider failure returns its
         # ticker alongside the error, so gating the refund on "ticker" not in
         # result skipped the one case the refund was written for and charged a
@@ -1538,25 +1543,29 @@ def _module_response(ticker: str, module: str, question: str = None,
                 content={"error": result["error"], "code": "provider_unavailable"},
             )
         return result
+    except DatabaseUnavailable:
+        raise  # asleep, not broken — the browser retries (see db_power.py)
     except Exception as exc:
         logger.debug("api_research_%s: error (type=%s): %s", module, type(exc).__name__, exc)
         _refund_if_free(ctx, sym, module, None)
         return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
-def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None) -> None:
+def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict | None,
+                    mode: str = "staged") -> None:
     """Return a non-owner caller's stage only when the failure provably cost
     nothing.
 
-    _get_provider() raises before any network call when no provider key is
-    configured, so that specific failure spent $0 and charging a stage for it
-    would be taking an allowance for nothing. Every other failure keeps the
-    stage: the call may already have been billed upstream, and refunding on a
-    mid-flight timeout would hand out unlimited retries of a paid operation.
+    That is what `cost_incurred: False` says: no provider was asked (no price
+    for the ticker, no key configured), or the provider refused before doing
+    any work. Charging a stage for that would be taking an allowance for
+    nothing. Every other failure keeps the stage: the call may already have
+    been billed upstream, and refunding on a mid-flight timeout would hand out
+    unlimited retries of a paid operation.
 
-    `ticker` is only needed for the HR path — an HR run-unit is keyed on
-    (ticker, mode, unit), unlike a guest stage, which is keyed on module alone
-    within its one already-bound ticker.
+    `ticker` and `mode` are only needed for the HR path — an HR run-unit is
+    keyed on (ticker, mode, unit), unlike a guest stage, which is keyed on
+    module alone within its one already-bound ticker.
     """
     if ctx is None or ctx.is_owner:
         return
@@ -1571,7 +1580,7 @@ def _refund_if_free(ctx: AuthCtx | None, ticker: str, module: str, result: dict 
         logger.info("refunding %s stage %s (reason=%s, nothing was billed)",
                     ctx.role, module, (result or {}).get("reason"))
         if ctx.is_hr:
-            store.refund_run_unit(ctx.guest_key_id, ticker, "staged", module)
+            store.refund_run_unit(ctx.guest_key_id, ticker, mode, module)
         elif ctx.is_guest:
             store.refund_guest_unit(ctx.guest_key_id, module)
 
@@ -1609,10 +1618,6 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     if bad is not None:
         return bad
 
-    gate = _budget_gate(ctx, sym, "synthesis")
-    if gate is not None:
-        return gate
-
     # Fence the posted module text before it reaches a prompt.
     #
     # _synthesis_prompt() interpolates these four fields raw, and run_synthesis
@@ -1627,12 +1632,18 @@ def api_research_synthesis(ticker: str, body: SynthesisBody,
     # Applied for every tier, not just guests: it costs the operator nothing and
     # a guard that only runs for some callers is a guard waiting to be bypassed.
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 
     try:
-        result = run_synthesis(ticker.upper(), fenced)
+        # The book first, as in _module_response().
+        holdings = _holdings(_book(ctx))
+        gate = _budget_gate(ctx, sym, "synthesis")
+        if gate is not None:
+            return gate
+
+        result = run_synthesis(ticker.upper(), fenced, book=holdings)
         if "error" in result:
             _refund_if_free(ctx, sym, "synthesis", result)
             return JSONResponse(
@@ -1896,7 +1907,7 @@ def api_byok_synthesis(
         return bad
 
     fenced = {
-        k: sanitize_prompt_text(v, label=f"MODULE_{k.upper()}") if v else v
+        k: sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f"MODULE_{k.upper()}") if v else v
         for k, v in body.model_dump().items()
     }
 
@@ -1994,6 +2005,10 @@ def api_model_court(
     if bad is not None:
         return bad
 
+    # The preview key may run on the owner's accounts, but not hear about them.
+    not_callers = tuple(name for name, key in (("perplexity", x_perplexity_key),
+                                               ("gemini", x_gemini_key))
+                        if ctx.is_hr and not key)
     if ctx.is_owner or ctx.is_hr:
         if not x_perplexity_key and provider_mode in ("both", "perplexity"):
             x_perplexity_key = os.getenv("PERPLEXITY_API_KEY") or x_perplexity_key
@@ -2027,9 +2042,15 @@ def api_model_court(
 
     try:
         result = run_model_court(ticker, question, x_perplexity_key, x_gemini_key,
-                                  provider_mode=provider_mode)
+                                  provider_mode=provider_mode, not_callers=not_callers)
         if "error" in result and "ticker" not in result:
             return JSONResponse(status_code=500, content={"error": "internal server error"})
+        if "error" in result:
+            # No side worked, so there is nothing to keep. Only the preview key
+            # was charged a run for this, so only it can get one back.
+            if ctx.is_hr:
+                _refund_if_free(ctx, sym, "court", result, mode="court")
+            return result
         # Best-effort: a history-save failure must never turn a completed (and
         # possibly billed) comparison into an error response.
         try:
@@ -3022,7 +3043,7 @@ def api_outlook_run(ctx: AuthCtx = Depends(require_owner)):
             brent = {"error": "brent feed unavailable"}
 
         result = run_portfolio_outlook(book, brent)
-        if "error" in result and "outlook" not in result:
+        if "error" in result:
             return result
         store.save_outlook(result)
         return {"outlook": _book(ctx).outlook()}

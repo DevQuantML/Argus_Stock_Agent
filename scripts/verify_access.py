@@ -632,7 +632,7 @@ def main():
           "<<<END:MODULE_REPORT>>>" in hostile, True)
     src = (ROOT / "api.py").read_text(encoding="utf-8")
     check("api_research_synthesis fences the body before run_synthesis",
-          "sanitize_prompt_text(v, label=f\"MODULE_{k.upper()}\")" in src, True)
+          "sanitize_prompt_text(v, max_len=_SYNTH_CAPS[k], label=f\"MODULE_{k.upper()}\")" in src, True)
 
     # ── Public metadata ────────────────────────────────────────────────────
     section("/api/meta serves the framework but never the book")
@@ -1063,7 +1063,7 @@ def main():
     api._rate_limit_store.clear()  # a clean budget for this section's own calls
 
     saved_synthesis = api.run_synthesis
-    api.run_synthesis = lambda ticker, modules: {
+    api.run_synthesis = lambda ticker, modules, **_kw: {
         "ticker": ticker, "mode": "synthesis", "synthesis": "BUY TRANCHE — stub",
         "bull_case": "b", "bear_case": "b2",
     }
@@ -1093,7 +1093,7 @@ def main():
     # needs its own proof rather than assuming the synthesis route's coverage
     # generalises.
     saved_mc = api.run_model_court
-    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both": {
+    api.run_model_court = lambda ticker, question, pk, gk, provider_mode="both", **_kw: {
         "ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
         "perplexity": {"report": "p"}, "gemini": {"report": "g"},
         "analysis": "stub analysis", "analysis_note": None,
@@ -1233,7 +1233,7 @@ def main():
     saved_mc = api.run_model_court
     mc_calls = []
 
-    def fake_mc(ticker, question, pk, gk, provider_mode="both"):
+    def fake_mc(ticker, question, pk, gk, provider_mode="both", **_kw):
         mc_calls.append(ticker)
         return {"ticker": ticker, "mode": "model_court", "provider_mode": provider_mode,
                 "perplexity": {"report": "p"}, "gemini": {"report": "g"},
