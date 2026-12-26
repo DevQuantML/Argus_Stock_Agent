@@ -46,6 +46,19 @@ _cache_lock = threading.Lock()
 _CCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
+# Some markets quote in a hundredth of the currency: London in pence,
+# Johannesburg in cents, Tel Aviv in agorot. Yahoo's market value and the
+# statements are in the main unit. The codes are case-sensitive: GBp is not GBP.
+_HUNDREDTHS = {"GBp": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+
+
+def main_unit(price: float | None, ccy: str | None) -> tuple[float | None, str | None, int]:
+    """(price in the main unit, main currency code, quoted units per main unit)."""
+    if ccy not in _HUNDREDTHS:
+        return price, ccy, 1
+    return (None if price is None else price / 100), _HUNDREDTHS[ccy], 100
+
+
 def _finite_positive(value) -> float | None:
     try:
         f = float(value)
@@ -97,6 +110,9 @@ def rate(from_ccy: str | None, to_ccy: str | None) -> dict | None:
     hand it any two currencies without special-casing the common one.
     """
     if not isinstance(from_ccy, str) or not isinstance(to_ccy, str):
+        return None
+    # Upper-casing would turn pence into pounds at a rate of 1.
+    if from_ccy in _HUNDREDTHS or to_ccy in _HUNDREDTHS:
         return None
 
     src, dst = from_ccy.strip().upper(), to_ccy.strip().upper()
