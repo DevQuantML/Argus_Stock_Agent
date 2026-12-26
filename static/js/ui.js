@@ -552,35 +552,24 @@ export function setStatus(text, kind = '') {
   n.className = kind;
 }
 
-export const out = () => $('out');
+/* #out shows one page at a time. Every tab and view draws in a page of its own,
+   so a run goes on writing in its page while another one is on screen. */
+export function showPage(page) { $('out').replaceChildren(page); }
 
-export function clearOut() {
-  const o = out();
-  if (o) { o.innerHTML = ''; o.classList.remove('aside'); }
+/* Keeps new output in view, on the page being read. */
+export function follow(page) {
+  const box = page.parentElement;
+  if (box && box.id === 'out') box.scrollTop = box.scrollHeight;
 }
 
-/* Closes the view or tab opened over a result and shows the result again. */
-export function closeAside() {
-  const o = out();
-  o.querySelector(':scope > [data-aside]')?.remove();
-  o.classList.remove('aside');
-}
-
-/* Follows new output, unless another page is open over it. */
-export function follow(o = out()) {
-  if (!o.classList.contains('aside')) o.scrollTop = o.scrollHeight;
-}
-
-export function writeLine(text, cls = '') {
-  const o = out();
-  if (!o) return null;
+export function writeLine(page, text, cls = '') {
   const n = el('div', cls, text);
-  o.appendChild(n);
-  follow(o);
+  page.appendChild(n);
+  follow(page);
   return n;
 }
 
-export function writeTitle(text) { return writeLine(text, 'r-title'); }
+export function writeTitle(page, text) { return writeLine(page, text, 'r-title'); }
 
 /* ── Typewriter ──────────────────────────────────────────────────────── */
 /* Reveals rendered markdown by walking text nodes, so tags stay intact and
@@ -611,7 +600,6 @@ export function typeHTML(container, html, done) {
   }
   if (!nodes.length) { finish(); return finish; }
 
-  const scroller = container.closest('#out') || container;
   const total = nodes.reduce((s, n) => s + n.full.length, 0);
   const delay = prefs.typeDelay();
   // Scale the chunk so even a long module finishes inside the cap.
@@ -622,7 +610,7 @@ export function typeHTML(container, html, done) {
 
   const revealAll = () => {
     for (const n of nodes) n.node.nodeValue = n.full;
-    follow(scroller);
+    follow(container);
   };
   const stop = () => {
     cancelled = true;
@@ -640,7 +628,7 @@ export function typeHTML(container, html, done) {
     const cur = nodes[i];
     ch = Math.min(cur.full.length, ch + CHUNK);
     cur.node.nodeValue = cur.full.slice(0, ch);
-    follow(scroller);
+    follow(container);
     if (ch >= cur.full.length) { i++; ch = 0; }
     if (i >= nodes.length) {
       document.removeEventListener('visibilitychange', onHide);
@@ -674,8 +662,10 @@ const META = {
 };
 
 export const pipeline = {
+  box: null,           // the list of the run in progress, on screen or not
+
   mount(container, locked = false) {
-    const box = el('div', 'pipe');
+    const box = this.box = el('div', 'pipe');
     box.id = 'pipe';
     for (const [key, label] of PIPE_STAGES) {
       const ai = PIPE_STAGES.findIndex(s => s[0] === key) >= 4;
@@ -690,7 +680,7 @@ export const pipeline = {
   },
 
   set(stage, status, meta) {
-    const row = $(`pl-${stage}`);
+    const row = this.box && this.box.querySelector(`#pl-${stage}`);
     if (!row) return;
     row.className = `pl ${status}`;
     const ic = row.querySelector('.ic');

@@ -159,10 +159,12 @@ def main():
           (app_code.count("startTerminal()"),
            "if (!started) { started = true; ui.boot(lines, () => startTerminal()); return; }"
            in app_code), (2, True))
-    # Opening a view used to clear the pane a paid run was still writing into.
-    host = app_code[app_code.index("function freshHost()"):]
-    check("opening a view hides a result, never clears it",
-          "clearOut" in host[:host.index("\n}")], False)
+    # Every page used to be drawn straight into #out, so opening one wiped a paid
+    # run that was still writing there, or put two companies on one page.
+    writers = {f.name: n for f in sorted((ROOT / "static" / "js").glob("*.js"))
+               if (n := len(re.findall(r"""\$\(['"]out['"]\)|getElementById\(['"]out['"]\)""",
+                                       f.read_text(encoding="utf-8"))))}
+    check("only ui.showPage() touches the results pane", writers, {"ui.js": 1})
 
     # ── 5. A missing price is known by its wording ────────────────────────
     # A staged run labels what is left "not run" rather than "provider down",

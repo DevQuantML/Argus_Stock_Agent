@@ -33,14 +33,11 @@ const state = {
   provider: 'perplexity',
 
   ticker: null,
-  stock: null,
-  quant: null,
-  history: null,
   period: '1y',
 
-  tabs: [],            // [{sym, html}] — rendered output cached per ticker
+  tabs: [],            // [{sym, page, chart}] — each draws in a page of its own
   active: null,
-  busy: false,
+  busy: null,          // the tab a run is writing in
   run: null,           // {controller, cancelled}
   cancelType: null,    // aborts an in-flight typewriter
   profile: null,       // onboarding answers — drives the tailored defaults
@@ -343,67 +340,64 @@ function loadMarketPrices() {
 /* ── Tabs ────────────────────────────────────────────────────────────── */
 
 function showTab(sym) {
-  const t = state.tabs.find(x => x.sym === sym);
-  if (!t) return;
+  const tab = state.tabs.find(x => x.sym === sym);
+  if (!tab) return;
   state.active = sym;
-  if (state.busy && sym === state.ticker) {
-    ui.closeAside();              // the run is still writing here, so keep what it has
-    paintChart();
-  } else {
-    if (!state.busy) ui.clearOut();
-    (state.busy ? freshHost() : $('out')).innerHTML = t.html;
-  }
-  wireChartControls();
+  ui.showPage(tab.page);
+  paintChart();                   // it may have been drawn off screen, or in another colour
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
-  ui.setStatus('COMPLETE', 'ok');
+  idleStatus('COMPLETE', 'ok');
 }
 
-/* A box for a view or another tab. What the pane held is hidden, not cleared:
-   a run may still be writing into it, and what it wrote was paid for. */
-function freshHost() {
-  ui.closeAside();
-  const box = el('div');
-  box.dataset.aside = '';
-  $('out').classList.add('aside');
-  $('out').appendChild(box);
-  return box;
+/* The status line belongs to a run for as long as there is one. */
+function idleStatus(text, kind) {
+  if (state.busy) ui.setStatus('RUNNING', 'run');
+  else ui.setStatus(text, kind);
+}
+
+/* Draws something that is not a tab: a view, the welcome or the command list. */
+function newPage() {
+  const page = el('div');
+  ui.showPage(page);
+  return page;
 }
 
 function closeTab(sym) {
+  if (state.busy === sym) {
+    ui.toast('This tab is still being written. Wait for it to finish, or press Stop.', 'warn'); return;
+  }
   state.tabs = state.tabs.filter(t => t.sym !== sym);
   if (state.active === sym) {
     if (state.tabs.length) showTab(state.tabs[state.tabs.length - 1].sym);
-    else { state.active = null; ui.clearOut(); welcome(); ui.setStatus('READY'); }
+    else { state.active = null; welcome(); idleStatus('READY'); }
   }
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
 }
 
+/* A tab with an empty page, on screen. */
 function openTab(sym) {
-  if (!state.tabs.some(t => t.sym === sym)) {
-    state.tabs.push({ sym, html: '' });
-    if (state.tabs.length > 6) state.tabs.shift();
+  let tab = state.tabs.find(t => t.sym === sym);
+  if (!tab) {
+    tab = { sym };
+    state.tabs.push(tab);
+    if (state.tabs.length > 6) state.tabs.splice(state.tabs[0].sym === state.busy ? 1 : 0, 1);
   }
+  tab.page = newPage();
+  tab.chart = null;
   state.active = sym;
   // The output goes in the research pane, so the panel must say so.
   setViewChrome('research');
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
-}
-
-function cacheTab(sym) {
-  const t = state.tabs.find(x => x.sym === sym);
-  if (!t) return;
-  const page = $('out').cloneNode(true);
-  page.querySelectorAll(':scope > [data-aside]').forEach(n => n.remove());
-  t.html = page.innerHTML;
+  return tab;
 }
 
 /* ── Welcome / help ──────────────────────────────────────────────────── */
 
 function welcome() {
-  const o = ui.out();
-  ui.writeTitle('ARGUS://READY');
+  const o = newPage();
+  ui.writeTitle(o, 'ARGUS://READY');
   const b = document.createElement('div');
   b.className = 'r-body';
   b.style.marginTop = '10px';
@@ -444,8 +438,8 @@ function welcome() {
 }
 
 function help() {
-  ui.clearOut();
-  ui.writeTitle('ARGUS://COMMANDS');
+  const o = newPage();
+  ui.writeTitle(o, 'ARGUS://COMMANDS');
   const rows = [
     ['research <SYM>', 'Full staged brief — quant, chart, then the paid AI modules behind a cost prompt.'],
     ['quant <SYM>', 'Fundamentals, quant grid and chart only. Always free.'],
@@ -470,15 +464,14 @@ function help() {
     `<div style="display:flex;gap:14px;margin-bottom:5px">
        <code style="min-width:130px;flex:0 0 130px">${c.replace(/</g, '&lt;')}</code>
        <span class="dim">${d}</span></div>`).join('');
-  ui.out().appendChild(b);
-  ui.setStatus('READY');
+  o.appendChild(b);
+  idleStatus('READY');
 }
 
 /* ── Chart ───────────────────────────────────────────────────────────── */
 
-function chartRefs() {
-  const refs = [];
-  const q = state.quant || {}, s = state.stock || {}, mp = s.my_position || {};
+function chartRefs(q, s) {
+  const refs = [], mp = s.my_position || {};
   const add = (label, v, key) => {
     if (v === null || v === undefined) return;      // Number(null) is 0
     if (Number.isFinite(Number(v))) refs.push({ label, value: Number(v), key });
@@ -490,17 +483,18 @@ function chartRefs() {
   return refs;
 }
 
-function paintChart() {
-  const host = document.getElementById('chart');
-  if (host && state.history) drawChart(host, state.history, { refs: chartRefs() });
+function paintChart(tab = state.tabs.find(t => t.sym === state.active)) {
+  const c = tab && tab.chart;
+  if (c && c.history) drawChart(c.host, c.history, { refs: c.refs });
 }
 
-function chartBlock() {
+/* The price chart of one tab, with its own range buttons and lines. */
+function addChart(tab, quant, stock) {
   const box = document.createElement('div');
   box.className = 'chart-box';
   box.innerHTML =
     `<div class="chart-hd">
-       <span class="panel-h">PRICE://${state.ticker}</span>
+       <span class="panel-h">PRICE://${tab.sym}</span>
        <div style="display:flex;align-items:center;gap:10px">
          <span id="chart-chg" class="dim tabnum" style="font-size:9px"></span>
          <div class="rng" role="group" aria-label="Chart range">
@@ -510,47 +504,45 @@ function chartBlock() {
        </div>
      </div>
      <div id="chart" style="min-height:170px"></div>`;
-  return box;
-}
-
-function wireChartControls() {
-  document.querySelectorAll('.rng button').forEach(b => {
-    b.onclick = async () => {
-      if (b.classList.contains('on') || !state.ticker) return;
-      document.querySelectorAll('.rng button').forEach(x => x.classList.remove('on'));
-      b.classList.add('on');
+  tab.chart = { host: box.querySelector('#chart'), chg: box.querySelector('#chart-chg'),
+                refs: chartRefs(quant, stock), history: null };
+  const buttons = box.querySelectorAll('.rng button');
+  buttons.forEach(b => {
+    b.onclick = () => {
+      if (b.classList.contains('on')) return;
+      buttons.forEach(x => x.classList.toggle('on', x === b));
       state.period = b.dataset.p;
-      await loadChart(state.ticker, state.period);
-      cacheTab(state.ticker);
+      loadChart(tab, state.period);
     };
   });
+  tab.page.appendChild(box);
+  return loadChart(tab, state.period);
 }
 
-async function loadChart(sym, period) {
-  const host = document.getElementById('chart');
-  if (host) host.innerHTML = '<div class="chart-empty">Loading price history…</div>';
+async function loadChart(tab, period) {
+  const c = tab.chart;
+  c.period = period;
+  c.history = null;
+  c.host.innerHTML = '<div class="chart-empty">Loading price history…</div>';
   try {
-    state.history = await api.getHistory(sym, period);
-    paintChart();
-    const chg = document.getElementById('chart-chg');
-    if (chg) {
-      const v = state.history.change_pct;
-      chg.textContent = v === null || v === undefined ? '' : `${ui.pct(v)} over period`;
-      chg.className = `tabnum ${Number(v) >= 0 ? 'pos' : 'neg'}`;
-      chg.style.fontSize = '9px';
-    }
+    const history = await api.getHistory(tab.sym, period);
+    if (c.period !== period) return true;           // another range was picked meanwhile
+    c.history = history;
+    drawChart(c.host, history, { refs: c.refs });
+    const v = history.change_pct;
+    c.chg.textContent = v === null || v === undefined ? '' : `${ui.pct(v)} over period`;
+    c.chg.className = `tabnum ${Number(v) >= 0 ? 'pos' : 'neg'}`;
     return true;
   } catch (err) {
-    state.history = null;
-    if (host) host.innerHTML = `<div class="chart-empty">${escapeHtml(err.message)}</div>`;
+    if (c.period === period) c.host.innerHTML = `<div class="chart-empty">${escapeHtml(err.message)}</div>`;
     return false;
   }
 }
 
 /* ── Free phase: fundamentals + quant + chart ────────────────────────── */
 
-async function loadFree(sym, { withPipeline = true } = {}) {
-  const o = ui.out();
+async function loadFree(tab, { withPipeline = true } = {}) {
+  const { sym, page: o } = tab;
   ui.setStatus('RUNNING', 'run');
 
   let demo;
@@ -564,16 +556,15 @@ async function loadFree(sym, { withPipeline = true } = {}) {
     return false;
   }
 
-  state.stock = demo.stock || {};
-  state.quant = demo.quant || {};
+  const s = demo.stock || {}, quant = demo.quant || {};
 
   /* An unknown symbol does not fail upstream — yfinance answers with a dict of
      nulls, so the API returns 200 and looks valid. A missing price is the only
      reliable "no such ticker" signal. */
-  if (state.stock.error || state.stock.price === null || state.stock.price === undefined) {
+  if (s.error || s.price === null || s.price === undefined) {
     if (withPipeline) for (const s of ['fundamentals', 'quant', 'brent']) ui.pipeline.set(s, 'failed');
     ui.setStatus('NO DATA', 'err');
-    ui.toast(state.stock.note || state.stock.error ||
+    ui.toast(s.note || s.error ||
       `No market data for ${sym}. Indian listings need .NS (NSE) or .BO (BSE).`, 'error');
     return false;
   }
@@ -587,15 +578,13 @@ async function loadFree(sym, { withPipeline = true } = {}) {
   if (demo.brent) { state.brent = demo.brent; ui.renderBrent(demo.brent, state.levels); }
 
   // Identity line
-  const s = state.stock;
   const id = document.createElement('div');
   id.className = 'r-body';
-  id.id = 'q-ident';          // the earnings chip lands here once it arrives
   id.style.marginTop = '10px';
   const bits = [];
   if (s.pct_from_52w_high !== null && s.pct_from_52w_high !== undefined)
     bits.push(`${ui.pct(s.pct_from_52w_high)} from 52w high`);
-  if (s.market_cap) bits.push(`${ui.compact(s.market_cap, state.quant.currencies?.amounts)} cap`);
+  if (s.market_cap) bits.push(`${ui.compact(s.market_cap, quant.currencies?.amounts)} cap`);
   if (s.analyst_rating) bits.push(String(s.analyst_rating).replace(/_/g, ' '));
   id.innerHTML =
     `<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
@@ -608,17 +597,15 @@ async function loadFree(sym, { withPipeline = true } = {}) {
   id.appendChild(nameLine);
   o.appendChild(id);
 
-  ui.renderQuant(o, state.quant, state.stock);
+  ui.renderQuant(o, quant, s);
 
-  o.appendChild(chartBlock());
   if (withPipeline) ui.pipeline.set('history', 'running');
   const th = performance.now();
-  const okc = await loadChart(sym, state.period);
+  const okc = await addChart(tab, quant, s);
   if (withPipeline) okc ? ui.pipeline.done('history', performance.now() - th)
                         : ui.pipeline.set('history', 'failed');
-  wireChartControls();
 
-  loadExtras(sym, o);
+  loadExtras(sym, o, id);
 
   // Under the numbers, on every path. A reader who never triggers an AI stage
   // still needs to know what this output is and is not.
@@ -633,27 +620,21 @@ async function loadFree(sym, { withPipeline = true } = {}) {
 /* Earnings date and headlines. Free, and deliberately NOT awaited: they are not
    pipeline stages, and a slow or empty headline feed must never hold up the
    numbers or fail the run. Each removes its own placeholder on failure. */
-function loadExtras(sym, o) {
+function loadExtras(sym, o, ident) {
   api.getEarnings(sym).then(d => {
-    if (!d || !d.next_earnings || state.ticker !== sym) return;
+    if (!d || !d.next_earnings) return;
     const chip = document.createElement('span');
     chip.className = 'chip-earn';
     const days = Math.ceil((Date.parse(d.next_earnings) - Date.now()) / 864e5);
     chip.textContent = Number.isFinite(days) && days >= 0 && days <= 21
       ? `NEXT EARNINGS ${d.next_earnings} · ${days}D`
       : `NEXT EARNINGS ${d.next_earnings}`;
-    $('q-ident')?.appendChild(chip);
-    cacheTab(sym);
+    ident.appendChild(chip);
   }).catch(() => { /* a missing date is normal, not an error */ });
 
   const box = document.createElement('div');
-  box.id = 'news-box';
   o.appendChild(box);
-  api.getNews(sym).then(d => {
-    if (state.ticker !== sym) return;
-    ui.renderNews($('news-box'), d && d.items);
-    cacheTab(sym);
-  }).catch(() => { $('news-box')?.remove(); });
+  api.getNews(sym).then(d => ui.renderNews(box, d && d.items)).catch(() => box.remove());
 }
 
 /* ── Staged research ─────────────────────────────────────────────────── */
@@ -749,9 +730,7 @@ async function refreshTier() {
 /* Takes the book off the page and out of memory, keeping only the run just
    made. The session is already gone, so paintAll() draws a visitor's page. */
 function forgetBook() {
-  const sym = state.ticker;
-  if (state.view === 'research' && state.active === sym) cacheTab(sym);
-  state.tabs = state.tabs.filter(t => t.sym === sym);
+  state.tabs = state.tabs.filter(t => t.sym === state.busy);
 
   state.info = null;
   state.portfolio = [];
@@ -764,8 +743,8 @@ function forgetBook() {
   paintAll();
 
   setViewChrome('research');
-  if (state.tabs.length) showTab(sym);
-  else { state.active = null; ui.renderTabs([], null); ui.clearOut(); welcome(); }
+  if (state.tabs.length) showTab(state.tabs[0].sym);
+  else { state.active = null; ui.renderTabs([], null); welcome(); }
 }
 
 /* used <= prevUsed covers both "nothing new" (a failed/skipped stage, or a
@@ -798,8 +777,7 @@ async function research(rawSym, { paid = true, question } = {}) {
   const sym = String(rawSym || '').trim().toUpperCase().replace(/[^A-Z0-9.=-]/g, '');
   if (!sym) { ui.toast('Usage: research <SYM>', 'warn'); return; }
 
-  state.busy = true;
-  state.ticker = sym;
+  state.busy = sym;
   $('btn-exec').disabled = true;
   const started = performance.now();
   // "Can this caller run paid AI?" is no longer "do they hold a session" — a
@@ -814,16 +792,14 @@ async function research(rawSym, { paid = true, question } = {}) {
   // A customer holds a session too, but it carries no research on the owner's key.
   const hasKey     = (api.auth.has() && !isUser() && !spent && !spentHr) || hasSelfKey;
 
-  openTab(sym);
-  ui.clearOut();
+  const tab = openTab(sym), o = tab.page;
   // A question only narrows the report module's own prompt — context,
   // policy, patterns and synthesis still run (and cost) exactly as before,
   // so the title stays 'STAGED RESEARCH' rather than implying a cheaper or
   // narrower run. The echoed line below is what confirms the question
   // itself was actually captured.
-  ui.writeTitle(`ARGUS://${sym} · ${paid ? 'STAGED RESEARCH' : 'QUANT ONLY'}`);
-  if (question) ui.writeLine(`❯ ${question}`, 'dim');
-  const o = ui.out();
+  ui.writeTitle(o, `ARGUS://${sym} · ${paid ? 'STAGED RESEARCH' : 'QUANT ONLY'}`);
+  if (question) ui.writeLine(o, `❯ ${question}`, 'dim');
   ui.pipeline.mount(o, !hasKey);
   if (!paid) for (const [k] of AI_MODULES) ui.pipeline.set(k, 'skipped');
   if (!paid) ui.pipeline.set('synthesis', 'skipped');
@@ -833,16 +809,15 @@ async function research(rawSym, { paid = true, question } = {}) {
   ui.pipeline.set('brent', 'running');
 
   try {
-    const ok = await loadFree(sym);
-    if (!ok) { cacheTab(sym); return; }
+    const ok = await loadFree(tab);
+    if (!ok) return;
 
-    if (!paid) { ui.setStatus('COMPLETE', 'ok'); cacheTab(sym); return; }
+    if (!paid) { ui.setStatus('COMPLETE', 'ok'); return; }
 
     if (!hasKey) {
       ui.setStatus('QUANT ONLY', 'ok');
       if (spent || spentHr) for (const [k] of AI_MODULES) ui.pipeline.set(k, 'locked', 'allowance used');
       o.appendChild(aiLockedNote(spent, spentHr));
-      cacheTab(sym);
       return;
     }
 
@@ -853,7 +828,6 @@ async function research(rawSym, { paid = true, question } = {}) {
        system this caller was never part of. */
     if (hasSelfKey) {
       await runSelfKeyResearch(sym, question, o, ownKey);
-      cacheTab(sym);
       return;
     }
 
@@ -868,7 +842,6 @@ async function research(rawSym, { paid = true, question } = {}) {
                + 'finish a full dive. Ask the owner for a fresh key.', 'warn', 8000);
         for (const [k] of AI_MODULES) ui.pipeline.set(k, 'locked', 'key expiring');
         ui.pipeline.set('synthesis', 'locked', 'key expiring');
-        cacheTab(sym);
         return;
       }
     }
@@ -883,7 +856,6 @@ async function research(rawSym, { paid = true, question } = {}) {
       ui.pipeline.set('synthesis', 'skipped');
       ui.setStatus('QUANT ONLY', 'ok');
       ui.toast('AI stages skipped — quant, chart and P&L are loaded.', 'info');
-      cacheTab(sym);
       return;
     }
     for (const [k] of AI_MODULES) if (!sel[k]) ui.pipeline.set(k, 'skipped');
@@ -913,7 +885,6 @@ async function research(rawSym, { paid = true, question } = {}) {
         head.textContent = `${label}${data.provider === 'groq' ? '  ·  GROQ · NO LIVE WEB' : ''}`;
         o.appendChild(head);
         await typeBlock(o, data.output || '');
-        cacheTab(sym);
       } catch (err) {
         /* Most kinds below are TERMINAL for the whole run, not per-stage
            hiccups, and each sets state.run.cancelled. Without that the loop
@@ -1015,7 +986,6 @@ async function research(rawSym, { paid = true, question } = {}) {
     }
 
     ui.setStatus(state.run.cancelled ? 'STOPPED' : 'COMPLETE', state.run.cancelled ? 'err' : 'ok');
-    cacheTab(sym);
   } finally {
     // Also on the happy path. refreshTier() was wired only into the error
     // branches, so after a COMPLETED dive the cached allowance still read 0/5:
@@ -1027,10 +997,9 @@ async function research(rawSym, { paid = true, question } = {}) {
     if (tier() === 'guest' || tier() === 'hr') await refreshTier();
     $('btn-stop').classList.add('hidden');
     const secs = ((performance.now() - started) / 1000).toFixed(1);
-    ui.writeLine(`— run complete in ${secs}s —`, 'dim');
-    cacheTab(sym);
+    ui.writeLine(o, `— run complete in ${secs}s —`, 'dim');
     state.run = null;
-    state.busy = false;
+    state.busy = null;
     $('btn-exec').disabled = false;
   }
 }
@@ -1227,24 +1196,21 @@ async function runModelCourt(sym) {
   const keys = await ui.showModelCourtKeys(sym, tier(), configured);
   if (!keys) return;
 
-  state.busy = true;
-  state.ticker = sym;
+  state.busy = sym;
   $('btn-exec').disabled = true;
   const started = performance.now();
 
-  openTab(sym);
-  ui.clearOut();
-  ui.writeTitle(`ARGUS://${sym} · MODEL COURT`);
-  const o = ui.out();
+  const tab = openTab(sym), o = tab.page;
+  ui.writeTitle(o, `ARGUS://${sym} · MODEL COURT`);
 
   try {
-    const ok = await loadFree(sym, { withPipeline: false });
-    if (!ok) { cacheTab(sym); return; }
+    const ok = await loadFree(tab, { withPipeline: false });
+    if (!ok) return;
 
     const mode = keys.providerMode || 'both';
     const runningLine = mode === 'both' ? 'Running Perplexity + Gemini in parallel…'
                        : mode === 'perplexity' ? 'Running Perplexity…' : 'Running Gemini…';
-    ui.writeLine(runningLine, 'dim');
+    ui.writeLine(o, runningLine, 'dim');
     const res = await api.runModelCourt(sym, keys.perplexityKey, keys.geminiKey,
                                          { providerMode: mode });
 
@@ -1302,9 +1268,8 @@ async function runModelCourt(sym) {
     // counter/farewell announced unconditionally, not only on success.
     if (tier() === 'hr') await refreshTier();
     const secs = ((performance.now() - started) / 1000).toFixed(1);
-    ui.writeLine(`— run complete in ${secs}s —`, 'dim');
-    cacheTab(sym);
-    state.busy = false;
+    ui.writeLine(o, `— run complete in ${secs}s —`, 'dim');
+    state.busy = null;
     $('btn-exec').disabled = false;
   }
 }
@@ -1322,10 +1287,8 @@ async function showHistory(rawSym) {
   const sym = String(rawSym || '').trim().toUpperCase().replace(/[^A-Z0-9.=-]/g, '');
   if (!sym) { ui.toast('Usage: history <SYM>', 'warn'); return; }
 
-  openTab(sym);
-  ui.clearOut();
-  ui.writeTitle(`ARGUS://${sym} · HISTORY`);
-  const o = ui.out();
+  const o = openTab(sym).page;
+  ui.writeTitle(o, `ARGUS://${sym} · HISTORY`);
 
   let runs;
   if (!isVisitor()) {
@@ -1333,7 +1296,6 @@ async function showHistory(rawSym) {
       runs = (await api.getResearchHistory(sym)).runs || [];
     } catch (err) {
       ui.toast(err.message || 'Could not load history.', 'error');
-      cacheTab(sym);
       return;
     }
   } else {
@@ -1341,9 +1303,8 @@ async function showHistory(rawSym) {
   }
 
   if (!runs.length) {
-    ui.writeLine(`No saved research for ${sym} yet — run \`research ${sym}\` or `
+    ui.writeLine(o, `No saved research for ${sym} yet — run \`research ${sym}\` or `
                + `\`court ${sym}\` first.`, 'dim');
-    cacheTab(sym);
     return;
   }
 
@@ -1404,7 +1365,6 @@ async function showHistory(rawSym) {
   });
 
   o.append(list, detail);
-  cacheTab(sym);
 }
 
 /* Typewriter that can be interrupted by Stop. */
@@ -1426,15 +1386,13 @@ function typeBlock(container, markdown) {
 
 async function scan() {
   if (state.busy) { ui.toast('A run is already in flight.', 'warn'); return; }
-  state.busy = true;
+  state.busy = 'SCAN';
   $('btn-exec').disabled = true;
   ui.setStatus('SCANNING', 'run');
 
-  openTab('SCAN');
-  ui.clearOut();
-  ui.writeTitle('ARGUS://SCAN · ALL HOLDINGS');
-  ui.writeLine('Free quant sweep — no API spend.', 'dim');
-  const o = ui.out();
+  const o = openTab('SCAN').page;
+  ui.writeTitle(o, 'ARGUS://SCAN · ALL HOLDINGS');
+  ui.writeLine(o, 'Free quant sweep — no API spend.', 'dim');
 
   const held = state.rows.filter(r => r.held);
   for (const r of held) {
@@ -1460,22 +1418,19 @@ async function scan() {
     }
   }
 
-  ui.writeLine('— scan complete —', 'dim');
+  ui.writeLine(o, '— scan complete —', 'dim');
   ui.setStatus('COMPLETE', 'ok');
-  cacheTab('SCAN');
-  state.busy = false;
+  state.busy = null;
   $('btn-exec').disabled = false;
 }
 
 /* ── Brent detail ────────────────────────────────────────────────────── */
 
 function brentDetail() {
-  openTab('BRENT');
-  ui.clearOut();
-  ui.writeTitle('ARGUS://BRENT · MACRO GATE');
-  const o = ui.out();
+  const o = openTab('BRENT').page;
+  ui.writeTitle(o, 'ARGUS://BRENT · MACRO GATE');
   const b = state.brent;
-  if (!b) { ui.writeLine('Brent feed unavailable.', 'dim'); ui.setStatus('ERROR', 'err'); return; }
+  if (!b) { ui.writeLine(o, 'Brent feed unavailable.', 'dim'); idleStatus('ERROR', 'err'); return; }
 
   const box = document.createElement('div');
   box.className = 'r-body';
@@ -1498,8 +1453,7 @@ function brentDetail() {
      ${rows}
      <p class="dim" style="margin-top:14px">${b.framework_note || ''}</p>`;
   o.appendChild(box);
-  ui.setStatus('COMPLETE', 'ok');
-  cacheTab('BRENT');
+  idleStatus('COMPLETE', 'ok');
 }
 
 /* ── Inspector ───────────────────────────────────────────────────────── */
@@ -1584,13 +1538,11 @@ async function runCommand(raw) {
   const cmd = head.toLowerCase();
   const arg = (rest[0] || '').toUpperCase().replace(/[^A-Z0-9.=-]/g, '');
 
-  if (state.busy && ['help', 'clear', 'brent', 'chart'].includes(cmd)) {
-    ui.toast('A run is in flight. Wait for it to finish, or press Stop.', 'warn'); return;
-  }
-
   switch (cmd) {
     case 'help':  help(); return;
-    case 'clear': state.tabs = []; state.active = null; ui.renderTabs([], null); ui.clearOut(); welcome(); ui.setStatus('READY'); return;
+    case 'clear':
+      if (state.busy) { ui.toast('A run is in flight. Wait for it to finish, or press Stop.', 'warn'); return; }
+      state.tabs = []; state.active = null; ui.renderTabs([], null); welcome(); ui.setStatus('READY'); return;
     case 'scan':  await scan(); return;
     case 'brent': brentDetail(); return;
 
@@ -1636,18 +1588,12 @@ async function runCommand(raw) {
 
     case 'chart': {
       if (!arg) { ui.toast('Usage: chart <SYM>', 'warn'); return; }
-      state.ticker = arg;
-      openTab(arg);
-      ui.clearOut();
-      ui.writeTitle(`ARGUS://${arg} · PRICE`);
-      const o = ui.out();
-      try { const d = await api.getQuant(arg); state.stock = d.stock || {}; state.quant = d.quant || {}; }
-      catch { state.stock = {}; state.quant = {}; }
-      o.appendChild(chartBlock());
-      await loadChart(arg, state.period);
-      wireChartControls();
-      ui.setStatus('COMPLETE', 'ok');
-      cacheTab(arg);
+      if (state.busy === arg) { ui.toast('A run is already in flight.', 'warn'); return; }
+      const tab = openTab(arg);
+      ui.writeTitle(tab.page, `ARGUS://${arg} · PRICE`);
+      const d = await api.getQuant(arg).catch(() => ({}));
+      await addChart(tab, d.quant || {}, d.stock || {});
+      idleStatus('COMPLETE', 'ok');
       return;
     }
 
@@ -1770,12 +1716,11 @@ async function showView(name) {
   ui.closeInspector();
 
   if (name === 'research') {
-    ui.setStatus(state.active ? 'COMPLETE' : 'READY', state.active ? 'ok' : '');
-    if (state.active) showTab(state.active); else { ui.clearOut(); welcome(); }
+    if (state.active) showTab(state.active); else { welcome(); idleStatus('READY'); }
     return;
   }
-  ui.setStatus(name.toUpperCase(), '');
-  const out = freshHost();
+  idleStatus(name.toUpperCase(), '');
+  const out = newPage();
 
   /* A visitor has no session, so both of these views would 401 and print an
      error. They are not doing anything wrong — they simply are not the owner —
@@ -1885,7 +1830,7 @@ function toggleFocus(force) {
   // rather than leave it to reappear when focus is switched back off.
   if (on) closePanels();
   try { localStorage.setItem(FOCUS_KEY, on ? '1' : '0'); } catch { /* private mode */ }
-  if (state.history) paintChart();
+  paintChart();
 }
 
 /* ── Narrow-viewport slide-in panels ─────────────────────────────────────
