@@ -41,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 
 # Load .env before anything else
@@ -51,8 +52,9 @@ except ImportError:
     pass  # dotenv optional — fall back to real env vars
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 # ── Postgres backend seam ────────────────────────────────────────────────
 # Chooses the storage backend ONCE, before anything in this process imports
@@ -221,6 +223,27 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+# ── Request values ────────────────────────────────────────────────────────
+
+def _storable(value):
+    """Text without what the databases refuse: NUL, and half a surrogate pair."""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "")
+
+
+# Use for every request-model field whose text can end up stored.
+StoredText = Annotated[str, BeforeValidator(_storable)]
+
+
+@app.exception_handler(RequestValidationError)
+async def _refused_body(request: Request, exc: RequestValidationError):
+    # FastAPI's own answer repeats the input back. NaN and broken Unicode cannot
+    # be written to JSON, so that turns a 422 into a 500. Leave the input out.
+    return JSONResponse(status_code=422, content={"detail": [
+        {k: e[k] for k in ("type", "loc", "msg") if k in e} for e in exc.errors()]})
+
 
 @app.exception_handler(DatabaseUnavailable)
 async def _database_waking(_request: Request, exc: DatabaseUnavailable):
@@ -1351,10 +1374,10 @@ class SynthesisBody(BaseModel):
     Capped here as a request-size guard; run_synthesis truncates again per
     module before building the prompt.
     """
-    report:   str = Field(default="", max_length=24000)
-    context:  str = Field(default="", max_length=24000)
-    policy:   str = Field(default="", max_length=24000)
-    patterns: str = Field(default="", max_length=24000)
+    report:   StoredText = Field(default="", max_length=24000)
+    context:  StoredText = Field(default="", max_length=24000)
+    policy:   StoredText = Field(default="", max_length=24000)
+    patterns: StoredText = Field(default="", max_length=24000)
 
 
 def _validated_ticker(ticker: str):
@@ -2335,8 +2358,8 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class AccessRequestBody(BaseModel):
-    email: str = Field(default="", max_length=254)
-    note:  str = Field(default="", max_length=280)
+    email: StoredText = Field(default="", max_length=254)
+    note:  StoredText = Field(default="", max_length=280)
 
 
 @app.post("/api/access-request")
@@ -2628,10 +2651,10 @@ def api_admin_hr_key():
 
 @app.post("/api/admin/hr-key/reset", dependencies=[Depends(require_owner)])
 def api_admin_hr_key_reset():
-    """Restore a full 5 runs — the operator's 'give them more' button,
-    alongside rotating AGENT_SECRET itself (which mints an entirely
-    different key with its own fresh budget). A no-op (not a 404) when the
-    key has never been redeemed: there is nothing to reset, but that is not
+    """Restore a full 5 runs, and lift a revocation — the operator's 'give them
+    more' button, alongside rotating AGENT_SECRET itself (which mints an
+    entirely different key with its own fresh budget). A no-op (not a 404) when
+    the key has never been redeemed: there is nothing to reset, but that is not
     an error the owner needs to see.
     """
     try:
@@ -2695,11 +2718,11 @@ def api_admin_revoke_owner(request: Request):
 # ── Profile ────────────────────────────────────────────────────────────────
 
 class ProfileBody(BaseModel):
-    name:       str = Field(default="", max_length=60)
-    experience: str = Field(default="", max_length=20)
-    risk:       str = Field(default="", max_length=20)
-    horizon:    str = Field(default="", max_length=20)
-    sectors:    list[str] = Field(default_factory=list, max_length=12)
+    name:       StoredText = Field(default="", max_length=60)
+    experience: StoredText = Field(default="", max_length=20)
+    risk:       StoredText = Field(default="", max_length=20)
+    horizon:    StoredText = Field(default="", max_length=20)
+    sectors:    list[StoredText] = Field(default_factory=list, max_length=12)
 
 
 @app.get("/api/profile")
@@ -2722,20 +2745,20 @@ def api_profile_save(body: ProfileBody, ctx: AuthCtx = Depends(require_writer)):
 # ── Positions & watchlist CRUD ─────────────────────────────────────────────
 
 class PositionBody(BaseModel):
-    ticker:    str = Field(max_length=16)
-    shares:    float | None = None
-    avg_cost:  float | None = None
-    buy_date:  str | None = Field(default=None, max_length=10)
-    stop_loss: float | None = None
-    trim_at:   float | None = None
-    thesis:    str = Field(default="", max_length=2000)
-    sector:    str = Field(default="", max_length=80)
+    ticker:    StoredText = Field(max_length=16)
+    shares:    float | None = Field(default=None, allow_inf_nan=False)
+    avg_cost:  float | None = Field(default=None, allow_inf_nan=False)
+    buy_date:  StoredText | None = Field(default=None, max_length=10)
+    stop_loss: float | None = Field(default=None, allow_inf_nan=False)
+    trim_at:   float | None = Field(default=None, allow_inf_nan=False)
+    thesis:    StoredText = Field(default="", max_length=2000)
+    sector:    StoredText = Field(default="", max_length=80)
 
 
 class WatchBody(BaseModel):
-    ticker: str = Field(max_length=16)
-    note:   str = Field(default="", max_length=500)
-    sector: str = Field(default="", max_length=80)
+    ticker: StoredText = Field(max_length=16)
+    note:   StoredText = Field(default="", max_length=500)
+    sector: StoredText = Field(default="", max_length=80)
 
 
 @app.get("/api/positions")
@@ -2805,7 +2828,7 @@ def api_watchlist_delete(ticker: str, ctx: AuthCtx = Depends(require_writer)):
 
 class ProviderKeyBody(BaseModel):
     provider: str = Field(max_length=16)
-    key: str = Field(default="", max_length=512)
+    key: StoredText = Field(default="", max_length=512)
 
 
 @app.post("/api/settings/provider-key", dependencies=[Depends(require_owner)])

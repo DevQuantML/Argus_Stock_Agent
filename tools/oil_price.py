@@ -10,6 +10,7 @@ Hardening applied:
 """
 
 import logging
+import math
 
 import yfinance as yf
 
@@ -19,6 +20,12 @@ from tools.validator import validate_ticker
 logger = logging.getLogger(__name__)
 
 _BRENT_TICKER = "BZ=F"
+
+
+def _price(value) -> float:
+    """Rounded price, or None for NaN and infinity, which JSON cannot carry."""
+    number = float(value)
+    return round(number, 2) if math.isfinite(number) else None
 
 
 def get_brent_price() -> float:
@@ -43,7 +50,7 @@ def get_brent_price() -> float:
         if hist is not None and not hist.empty:
             close_val = hist["Close"].iloc[-1]
             if close_val is not None:
-                return round(float(close_val), 2)
+                return _price(close_val)
 
         # Fallback to info dict
         info = brent.info
@@ -55,7 +62,7 @@ def get_brent_price() -> float:
 
         price = info.get("regularMarketPrice") or info.get("previousClose")
         if price is not None:
-            return round(float(price), 2)
+            return _price(price)
 
         logger.debug(
             "get_brent_price: no price field found in info dict (keys=%s)",

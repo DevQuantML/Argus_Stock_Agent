@@ -1390,6 +1390,130 @@ def main():
     so.delete("/api/session")
     check("signing out removes the row", store.session_info(mine), None)
 
+    section("saved runs — a guest or preview key keeps at most 100 in total")
+    total = 100
+
+    def saved(tier, key_id):
+        return [r["ticker"] for r in store._rows(
+            "SELECT ticker FROM research_runs WHERE tier = ? AND guest_key_id IS ? "
+            "ORDER BY id", (tier, key_id))]
+
+    keep_id, _, _ = store.create_guest_key("many-runs")
+    other_id, _, _ = store.create_guest_key("other-runs")
+    store.save_research_run("OTHER", "model_court", "guest", other_id, {})
+    for i in range(total + 5):
+        store.save_research_run(f"T{i}", "model_court", "guest", keep_id, {})
+    kept = saved("guest", keep_id)
+    check("the total is capped across tickers", len(kept), total)
+    check("...keeping the newest", (kept[0], kept[-1]), ("T5", f"T{total + 4}"))
+    check("...and another key's runs are untouched", len(saved("guest", other_id)), 1)
+    before_owner = len(saved("owner", None))
+    for i in range(total + 5):
+        store.save_research_run(f"OW{i}", "synthesis", "owner", None, {})
+    check("the owner has no total limit", len(saved("owner", None)) - before_owner, total + 5)
+    one_id, _, _ = store.create_guest_key("one-ticker")
+    for i in range(store.RESEARCH_HISTORY_LIMIT + 3):
+        store.save_research_run("SAME", "model_court", "guest", one_id, {})
+    check("the per-ticker limit still applies",
+          len(saved("guest", one_id)), store.RESEARCH_HISTORY_LIMIT)
+
+    section("access requests — the form and Google queues are counted separately")
+
+    def ask(who, via):
+        return store.create_access_request(f"{who}@q.example", f"{who}@q.example", "", via=via)[0]
+
+    def empty_queue():
+        store._exec("DELETE FROM access_requests")
+
+    real_limits = store._MAX_PENDING, store._MAX_REQUESTS
+    try:
+        for limit, name in (("_MAX_PENDING", "waiting"), ("_MAX_REQUESTS", "total")):
+            for full, free in (("form", "google"), ("google", "form")):
+                empty_queue()
+                store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+                setattr(store, limit, 2)
+                got = [ask(f"{full}{i}", full) for i in range(3)]
+                check(f"the {full} queue closes at its {name} limit", got, ["ok", "ok", "closed"])
+                check(f"...and the {free} queue stays open", ask(f"{free}0", free), "ok")
+    finally:
+        store._MAX_PENDING, store._MAX_REQUESTS = real_limits
+        empty_queue()
+
+    section("HR preview key — revoked, then reset")
+    api._rate_limit_store.clear()
+    api._auth_fail_store.clear()
+    store.reset_hr_budget(hr_id)
+    store.revoke_all_guest_access()
+
+    def unlock_hr():
+        return TestClient(api.app).post("/api/session", json={"key": hr_key})
+
+    r = unlock_hr()
+    check("a revoked preview key is refused", r.status_code, 401)
+    check("...and told it was revoked, not that its runs are used",
+          ("revoked" in r.json().get("error", ""), "used" in r.json().get("error", "")),
+          (True, False))
+    r = owner_client().post("/api/admin/hr-key/reset")     # oc was signed out above
+    check("reset reports a usable key", r.json().get("usage", {}).get("revoked"), False)
+    check("...and it unlocks again", unlock_hr().status_code, 200)
+    dead_id, dead_raw, _ = store.create_guest_key("stays-revoked")
+    store.revoke_guest_key(dead_id)
+    check("reset refuses a guest key", store.reset_hr_budget(dead_id), False)
+    check("...which stays revoked", store.guest_key_for(dead_raw)["dead"], "revoked")
+
+    section("numbers from Yahoo — NaN and infinity count as missing")
+    from tools import oil_price, stock_data
+    for bad in (float("nan"), float("inf"), float("-inf"), "Infinity", "NaN"):
+        check(f"_safe_float({bad!r}) gives the default",
+              stock_data._safe_float(bad, "missing"), "missing")
+    check("an ordinary number still converts", stock_data._safe_float("2.5"), 2.5)
+
+    import pandas as pd
+
+    real_ticker = oil_price.yf.Ticker
+
+    def brent(close, info):
+        class _T:
+            def __init__(self, _symbol):
+                self.info = info
+
+            def history(self, **_k):
+                return pd.DataFrame({"Close": [close] if close is not None else []})
+
+        oil_price.yf.Ticker = _T
+        try:
+            return oil_price.get_brent_price()
+        finally:
+            oil_price.yf.Ticker = real_ticker
+
+    for bad in (float("nan"), float("inf")):
+        check(f"a {bad} Brent close is no price", brent(bad, {}), None)
+        check(f"a {bad} Brent quote is no price", brent(None, {"regularMarketPrice": bad}), None)
+    check("an ordinary Brent close is read", brent(74.3, {}), 74.3)
+
+    section("SQLite — a failed write does not block the next one")
+    api._rate_limit_store.clear()
+    free_id, _, _ = store.create_guest_key("after-failure")
+    huge = 2 ** 70
+    for name, write in (
+        ("_exec", lambda: store._exec("DELETE FROM meta WHERE key = ?", (huge,))),
+        ("deciding a request", lambda: store.decide_access_request(huge, "denied")),
+        ("reopening a request", lambda: store.reopen_access_request(huge)),
+        ("revoking a key", lambda: store.revoke_guest_key(huge)),
+        ("saving a run", lambda: store.save_research_run("AAPL", "synthesis", "guest", huge, {})),
+        ("filing a request", lambda: store.create_access_request("x@q.example", "\ud800", "")),
+    ):
+        try:
+            write()
+            failed = False
+        except (OverflowError, UnicodeEncodeError):
+            failed = True
+        check(f"CONTROL: {name} fails on a value SQLite cannot take", failed, True)
+        check(f"...and no transaction is left open ({name})", store._conn.in_transaction, False)
+        store._conn.rollback()
+    check("a guest stage can still be claimed",
+          store.consume_guest_unit(free_id, "NVDA", "report"), "ok")
+
     # ── Final cost assertion ───────────────────────────────────────────────
     section("cost — no unintended provider call remains outstanding")
     check("provider invocation count since the last deliberate stub hit", calls, [])

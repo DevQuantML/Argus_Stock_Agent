@@ -73,6 +73,8 @@ def main():
     google(api, accounts, store)
     separation(api, accounts, store)
     account_routes(api, accounts, store)
+    queues(api, store)
+    unstorable(api, store)
 
 
 def approve(store, email):
@@ -595,6 +597,98 @@ def account_routes(api, accounts, store):
     check("...and is gone from the list",
           "carl@example.com" in [a["email"] for a in owner.get("/api/admin/accounts").json()["accounts"]], False)
     check("...without touching anyone else", bob.get("/api/positions").json(), bobs)
+
+
+def queues(api, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("7. a full request form does not close Google sign-up, nor the reverse")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+
+    def empty():
+        with store.txn() as run:
+            run("DELETE FROM access_requests")
+
+    def form(who):
+        api._rate_limit_store.clear()
+        return TestClient(api.app).post("/api/access-request",
+                                        json={"email": f"{who}@q.example"}).status_code
+
+    def google(who):
+        r = sign_in(TestClient(api.app), fake, f"g-{who}", f"{who}@q.example")
+        return r.headers["location"]
+
+    real = store._MAX_PENDING
+    store._MAX_PENDING = 2
+    try:
+        empty()
+        check("the form queue fills and closes", [form(f"f{i}") for i in range(3)], [200, 200, 503])
+        check("...and Google sign-up stays open", google("late"), "/?signin=pending")
+        empty()
+        check("the Google queue fills and closes", [google(f"q{i}") for i in range(3)],
+              ["/?signin=pending", "/?signin=pending", "/?signin=closed"])
+        check("...and the form stays open", form("someone"), 200)
+    finally:
+        store._MAX_PENDING = real
+        empty()
+
+
+def unstorable(api, store):
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("8. values that cannot be stored")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    approve(store, "val@example.com")
+    val = TestClient(api.app, raise_server_exceptions=False)
+    sign_in(val, fake, "g-val", "val@example.com", "Val")
+    anyone = TestClient(api.app, raise_server_exceptions=False)
+
+    def post(client, path, raw):
+        api._rate_limit_store.clear()
+        return client.post(path, content=raw, headers={"Content-Type": "application/json"})
+
+    for name, number in (("NaN", "NaN"), ("Infinity", "Infinity"), ("-Infinity", "-Infinity"),
+                         ("an overflowing number", "1e999"), ('the text "nan"', '"nan"')):
+        for field in ("shares", "avg_cost", "stop_loss", "trim_at"):
+            r = post(val, "/api/positions", '{"ticker":"ZZZ","%s":%s}' % (field, number))
+            check(f"{name} in {field} is refused", r.status_code, 422)
+    r = val.get("/api/positions")
+    check("...and nothing was stored",
+          (r.status_code, r.status_code == 200 and "ZZZ" in r.json()["positions"]), (200, False))
+    val.delete("/api/positions/ZZZ")
+
+    bad = r"a\u0000b\ud800c"       # NUL and half a surrogate pair, as JSON escapes
+    r = post(val, "/api/positions",
+             '{"ticker":"BA\\u0000D","shares":1,"thesis":"%s","sector":"%s"}' % (bad, bad))
+    check("a holding with unstorable characters saves", r.status_code, 200)
+    held = val.get("/api/positions").json()["positions"].get("BAD", {})
+    check("...with them removed", (held.get("thesis"), held.get("sector")), ("abc", "abc"))
+    r = post(val, "/api/watchlist", '{"ticker":"WAT\\ud800","note":"%s","sector":"%s"}' % (bad, bad))
+    check("a watchlist entry with them saves", r.status_code, 200)
+    w = val.get("/api/watchlist").json()["watchlist"].get("WAT", {})
+    check("...with them removed", (w.get("note"), w.get("sector")), ("abc", "abc"))
+    r = post(val, "/api/profile", '{"name":"%s","sectors":["%s"],"risk":"balan\\u0000ced"}' % (bad, bad))
+    check("a profile with them saves", r.status_code, 200)
+    p = val.get("/api/profile").json()["profile"] or {}
+    check("...with them removed", (p.get("name"), p.get("sectors"), p.get("risk")),
+          ("abc", ["abc"], "balanced"))
+    r = post(anyone, "/api/access-request",
+             '{"email":"nu\\u0000l\\ud800@q.example","note":"%s"}' % bad)
+    check("the public form with them succeeds", r.status_code, 200)
+    check("...and stores the cleaned text",
+          [(x["email"], x["note"]) for x in store.list_access_requests()
+           if x["email_norm"] == "nul@q.example"], [("nul@q.example", "abc")])
+    try:
+        body = api.SynthesisBody(report="a\x00b\ud800c", context="\x00", policy="\udfff",
+                                 patterns="ok")
+        got = (body.report, body.context, body.policy, body.patterns)
+    except ValueError as exc:
+        got = type(exc).__name__
+    check("synthesis text is cleaned too", got, ("abc", "", "", "ok"))
+    r = post(anyone, "/api/access-request", '{"note":"\\ud800","email":5}')
+    check("a refused body holding them is still answered", r.status_code, 422)
 
 
 def report():

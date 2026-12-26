@@ -11,6 +11,7 @@ Hardening applied:
 """
 
 import logging
+import math
 
 import yfinance as yf
 
@@ -52,13 +53,17 @@ def _live_book() -> tuple[dict, dict]:
 
 
 def _safe_float(value, default=None):
-    """Convert a value to float, returning default if value is None or invalid."""
+    """Convert a value to float, returning default if value is None or invalid.
+
+    NaN and infinity count as invalid: they cannot be written to JSON.
+    """
     if value is None:
         return default
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def get_price_and_fundamentals(ticker: str) -> dict:
