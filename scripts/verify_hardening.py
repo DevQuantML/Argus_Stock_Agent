@@ -820,6 +820,9 @@ MODULES = ("report", "context", "policy", "patterns")
 
 def research_calls():
     import http.client
+    import io
+    import urllib.error
+
     import httpx
     import api
     import store
@@ -1170,6 +1173,29 @@ def research_calls():
     check("Gemini: a reply stopped at the length limit says so too",
           (st, cut.startswith("Half a sent"), cut.endswith("cut short.")), ({}, True, True))
     check("CONTROL: Gemini: a finished reply is untouched", gemini(reason="STOP"), ("Half a sent", {}))
+
+    # A gateway answers in the provider's place, and its page can hold any word
+    # or number. Whether the provider had started work is not known.
+    def answered(code, body):
+        """What _call() makes of one refusal, from each kind of client."""
+        groq = pr._openai_client("groq", "gsk_" + "k" * 40).with_options(http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(code, text=body))))
+        refusal = urllib.error.HTTPError("https://x.test", code, "", {}, io.BytesIO(body.encode()))
+        with mock.patch.object(gemini_native.urllib.request, "urlopen", side_effect=refusal):
+            both = [call(c)[1] for c in (groq, gemini_native.GeminiNativeClient("AIza" + "g" * 35))]
+        return [(st.get("reason"), st.get("cost_incurred")) for st in both]
+
+    for code, body, says in (
+            (500, '{"error": {"message": "invalid reply from upstream"}}', "invalid"),
+            (502, "<h1>Bad Gateway</h1> request timed out", "timed out"),
+            (502, "<h1>Bad Gateway</h1> 401 Unauthorized", "401"),
+            (503, '{"error": {"message": "overloaded", "request_id": "req_84290"}}', "429 in a request id")):
+        check(f"a {code} that says {says} is an error that may have been billed",
+              answered(code, body), [("error", True)] * 2)
+    for code, body, want in (
+            (401, '{"error": {"message": "Invalid API Key"}}', "auth"),
+            (429, '{"error": {"message": "limit of 500 requests a day reached"}}', "ratelimit")):
+        check(f"CONTROL: a {code} is still {want!r}, and free", answered(code, body), [(want, False)] * 2)
 
     # A character no header can carry stops the request before it is sent.
     asked = []

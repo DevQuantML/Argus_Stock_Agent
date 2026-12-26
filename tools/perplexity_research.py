@@ -337,6 +337,16 @@ def _call(prompt: str, model: str = _SONAR_PRO, max_tokens: int = 2000,
             raw = raw.replace(secret, "***REDACTED***")
         err = raw.lower()
 
+        # From 500 up the answer is a gateway's or a fault at the provider, and
+        # its text can hold any word or number: only the status is read. It may
+        # have come after the work was done, so it counts as billed. A timeout
+        # has no status, because no answer came.
+        said = re.match(r"error code: (\d{3})", err)
+        code = getattr(exc, "status_code", None) or (int(said[1]) if said else 0)
+        if code >= 500:
+            logger.error("_call: the provider answered %s (model=%s): %s", code, model, raw)
+            return _fail("error", True)
+
         if "timeout" in err or "timed out" in err:
             logger.error("_call: request timed out (model=%s): %s", model, raw)
             return _fail("timeout", True)        # may already have been billed
