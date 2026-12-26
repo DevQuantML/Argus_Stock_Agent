@@ -24,9 +24,12 @@ from a run that failed. Yahoo and every AI client are stand-ins there.
 
 Run:  python scripts/verify_hardening.py
 """
+import html
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -267,6 +270,10 @@ def main():
     for page in ("/docs", "/redoc", "/docs/oauth2-redirect", "/openapi.json"):
         check(f"{page} is not served", client.get(page).status_code, 404)
     check("/health still answers", client.get("/health").status_code, 200)
+
+    # ── What the browser is told to keep, and what may start a paid run ────
+    _check_browser_headers(api, client)
+    _check_markdown_links()
 
     # ── 2. Prompt sanitiser ───────────────────────────────────────────────
 
@@ -946,6 +953,11 @@ def research_calls():
 
     store.upsert_position("AAPL", {"shares": 1.0, "avg_cost": 50.0, "thesis": "OWN-THESIS-5c1"})
     fresh()
+
+    def full_runs():
+        return [r["mode"] for r in owner.get("/api/research/AAPL/history").json()["runs"]].count("full")
+
+    before = full_runs()
     for ai, runs, outlook in ((Provider(), 1, "a reply"), (Provider(refuse(timeout)), 1, "a reply")):
         with market(pr), mock.patch.object(api, "get_brent_signal", lambda: {"error": "x"}), ai.behind(pr):
             shot = owner.get("/api/research/AAPL").json()
@@ -953,7 +965,7 @@ def research_calls():
         failed = ai.sent and "error" in shot
         kind = "failed" if failed else "CONTROL: good"
         check(f"{kind} runs: history holds the good one only",
-              [r["mode"] for r in owner.get("/api/research/AAPL/history").json()["runs"]].count("full"), runs)
+              full_runs() - before, runs)
         check(f"{kind} runs: the saved outlook is the good one",
               owner.get("/api/portfolio/outlook").json()["outlook"]["outlook"], outlook)
         check(f"{kind} runs: the outlook reply {'is an error alone' if failed else 'is the outlook'}",
@@ -1421,6 +1433,210 @@ def oil_price_cache():
             check("...and was tried once", len(looked) - before, 1)
     finally:
         oil_price._last = None
+
+
+def _check_browser_headers(api, client):
+    """Response headers for the browser, and the one kind of request that may
+    start research. Both research functions are counting stubs."""
+    import accounts
+
+    calls = []
+    saved = (api.run_perplexity_research, api.run_research_module, api.run_synthesis)
+    prev_secret = os.environ.get("AGENT_SECRET")
+    os.environ["AGENT_SECRET"] = "hardening-headers-secret"
+    api.run_perplexity_research = lambda t, *a, **k: calls.append(t) or {"ticker": t, "report": "R"}
+    api.run_research_module = lambda t, m, *a, **k: calls.append(t) or {"ticker": t, "module": m, "output": "o"}
+    api.run_synthesis = lambda t, *a, **k: calls.append(t) or {"ticker": t, "synthesis": "s"}
+    key = {"X-Agent-Key": "hardening-headers-secret"}
+    try:
+        api._rate_limit_store.clear()
+
+        def ask(path, dest=None, method="GET", **kw):
+            headers = dict(key, **({"Sec-Fetch-Dest": dest} if dest else {}))
+            return client.request(method, path, headers=headers, **kw)
+
+        refused = {"error": "Start research from the ARGUS page.", "code": "page_only"}
+        for label, path, method in (
+                ("one-shot", "/api/research/AAPL", "GET"),
+                ("stage", "/api/research/AAPL/report", "GET"),
+                ("synthesis", "/api/research/AAPL/synthesis", "POST"),
+                ("a ticker called history", "/api/research/history", "GET")):
+            for dest in ("document", "image", "iframe"):
+                r = ask(path, dest, method, json={} if method == "POST" else None)
+                check(f"{label} research opened as a {dest} is refused",
+                      (r.status_code, r.json()), (403, refused))
+        check("a refused research request never reaches the research code", calls, [])
+        check("the refusal carries the security headers",
+              ask("/api/research/AAPL", "document").headers.get("x-content-type-options"), "nosniff")
+
+        for dest, label in (("empty", "the page's own fetch"), (None, "a script with no header")):
+            calls.clear()
+            check(f"research from {label} still runs",
+                  (ask("/api/research/AAPL", dest).status_code, calls), (200, ["AAPL"]))
+            calls.clear()
+            check(f"a research stage from {label} still runs",
+                  (ask("/api/research/AAPL/report", dest).status_code, calls), (200, ["AAPL"]))
+        check("saved research can still be opened as a page",
+              ask("/api/research/AAPL/history", "document").status_code, 200)
+
+        # ── Nothing private stays in the browser cache ────────────────────
+        for label, r in (("a public answer", client.get("/api/meta")),
+                         ("the book", ask("/api/profile")),
+                         ("a refusal", client.get("/api/profile")),
+                         ("a refused research link", ask("/api/research/AAPL", "document")),
+                         ("a sign-in route", client.get("/auth/google/login", follow_redirects=False))):
+            check(f"{label} is not cached", r.headers.get("cache-control"), "no-store")
+        check("the page's own files are left as they were",
+              client.get("/static/js/md.js").headers.get("cache-control"), None)
+
+        r = client.delete("/api/session")
+        check("signing out clears the browser's cache",
+              r.headers.get("clear-site-data"), '"cache"')
+        check("reading the session does not",
+              client.get("/api/session").headers.get("clear-site-data"), None)
+
+        _, uid = accounts.admit("sub-headers", "headers@example.test", "H", open_to_all=True)
+        token, _ = accounts.create_session(uid)
+        r = client.delete("/api/account")
+        check("a refused account deletion clears nothing",
+              (r.status_code, r.headers.get("clear-site-data")), (401, None))
+        client.cookies.set(api.SESSION_COOKIE, token)
+        r = client.delete("/api/account")
+        check("deleting an account clears the browser's cache",
+              (r.status_code, r.headers.get("clear-site-data")), (200, '"cache"'))
+    finally:
+        client.cookies.clear()
+        api.run_perplexity_research, api.run_research_module, api.run_synthesis = saved
+        if prev_secret is None:
+            os.environ.pop("AGENT_SECRET", None)
+        else:
+            os.environ["AGENT_SECRET"] = prev_secret
+        api._rate_limit_store.clear()
+        api._auth_fail_store.clear()
+
+
+# Runs in node against static/js/md.js, which the browser loads as a module.
+_MD_PROBE = r"""
+import { renderMarkdown } from './md.mjs';
+const cases = JSON.parse(process.argv[2]);
+const out = {};
+for (const [name, src] of Object.entries(cases)) out[name] = renderMarkdown(src);
+let t = performance.now();
+renderMarkdown('['.repeat(30000));
+out.__ms = performance.now() - t;
+for (const [name, mark] of [['__stars', '*'], ['__ticks', '`']]) {
+  t = performance.now();
+  renderMarkdown('https://a.test/' + mark.repeat(30000) + 'x');
+  out[name] = performance.now() - t;
+}
+console.log(JSON.stringify(out));
+"""
+
+
+_AFTER_AN_ADDRESS = (".", ",", ";", ":", "!", "?")
+
+
+def _check_markdown_links():
+    node = shutil.which("node")
+    if not node:
+        print("  SKIP  links in research text (node is missing)")
+        return
+    cases = {
+        "plain": "[Reuters](https://a.test/x?q=1&r=2)",
+        "bare": "See https://a.test/x_y now",
+        "nested": "[R](https://a.test/(https://b.test/style=position:fixed;inset:0;opacity:0)",
+        "handler": "[R](https://a.test/(https://b.test/onclick=alert`1`)",
+        "quotes": "[a](https://x.test/\"onmouseover=\"alert(1)) https://y.test/'z <https://w.test>",
+        "stars": "[a](https://x.test/*b*/**c**)",
+        "bare_stars": "https://x.test/*b*/c",
+        "ticks": "[a](https://x.test/`b`)",
+        "bold": "**see https://a.test/x**",
+        "label": "[ https://a.test ](https://b.test)",
+        "styled_label": "[**bold** name](https://a.test)",
+        "citation": "claim [a [1](https://a.test)",
+        "script": "[a](javascript:alert(1)) [b](data:text/html,x)",
+        "nul": "\x000\x00 [a](https://a.test) \x000\x00",
+        "stop_after_bold": "**Source: https://a.test/page**.",
+        "comma_after_bold": "**see https://a.test/y**, then",
+        "colon_after_bold": "**Link: https://a.test/x**: details",
+        "stop_after_italic": "*see https://a.test/x*.",
+        "stop_after_code": "run `curl https://a.test/x`.",
+        **{f"after{i}": f"See https://a.test/x{mark} then"
+           for i, mark in enumerate(_AFTER_AN_ADDRESS)},
+        "inside": "https://a.test/v1.2/a?b=1,2;c:d!e&f=g_h",
+        "amp_end": "https://a.test/x?a=1& then",
+        "as_written": "[a](https://a.test/x.) [b](https://a.test/y?)",
+        "apostrophe": "[McDonald's](https://en.wikipedia.org/wiki/McDonald's)",
+        "bare_apostrophe": "See https://a.test/McDonald's.",
+        "quoted": "see (https://a.test/x') now",
+    }
+    with tempfile.TemporaryDirectory(prefix="argus-md-") as tmp:
+        src = Path(__file__).resolve().parent.parent / "static" / "js" / "md.js"
+        (Path(tmp) / "md.mjs").write_bytes(src.read_bytes())
+        (Path(tmp) / "probe.mjs").write_text(_MD_PROBE, encoding="utf-8")
+        run = subprocess.run([node, "probe.mjs", json.dumps(cases)], cwd=tmp,
+                             capture_output=True, text=True, timeout=60)
+    check("md.js runs under node", (run.returncode, run.stderr[-300:]), (0, ""))
+    if run.returncode:
+        return
+    out = json.loads(run.stdout)
+    ms = out.pop("__ms")
+    long_marks = {n: out.pop(n) for n in ("__stars", "__ticks")}
+
+    # An address: http(s), no quote, space, < or >, as the browser reads it.
+    address = re.compile(r"""https?://[^\s"'<>]+""")
+    anchor = re.compile(
+        r'<a href="([^"]*)" target="_blank" rel="noopener noreferrer">')
+    hrefs = {}
+    for name, rendered in out.items():
+        hrefs[name] = anchor.findall(rendered)
+        check(f"md.js {name}: every <a is one it wrote", rendered.count("<a "), len(hrefs[name]))
+        check(f"md.js {name}: every href is one plain address",
+              [h for h in hrefs[name] if not address.fullmatch(html.unescape(h))], [])
+        check(f"md.js {name}: no link inside a link",
+              re.search(r"<a [^>]*>(?:(?!</a>).)*<a ", rendered), None)
+
+    check("an ordinary link keeps its address", hrefs["plain"], ["https://a.test/x?q=1&amp;r=2"])
+    check("a bare address is linked as written", hrefs["bare"], ["https://a.test/x_y"])
+    check("stars in a link's address stay there", hrefs["stars"], ["https://x.test/*b*/**c**"])
+    check("stars in a bare address stay there", hrefs["bare_stars"], ["https://x.test/*b*/c"])
+    check("backticks in a link's address stay there", hrefs["ticks"], ["https://x.test/`b`"])
+    check("bold around a bare address still works",
+          (hrefs["bold"], out["bold"].startswith("<p><strong>see <a "),
+           out["bold"].endswith("</a></strong></p>")),
+          (["https://a.test/x"], True, True))
+    check("a link's label is still styled", "<strong>bold</strong> name</a>" in out["styled_label"], True)
+    check("script and data addresses are not linked", hrefs["script"], [])
+    check("30,000 [ characters render in under 0.1 s", ms < 100, True)
+    check("30,000 * inside an address render in under 0.1 s", long_marks["__stars"] < 100, True)
+    check("30,000 ` inside an address render in under 0.1 s", long_marks["__ticks"] < 100, True)
+
+    link = lambda href: ('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
+                         % (href, href))
+    for name, want in (
+        ("stop_after_bold", f"<strong>Source: {link('https://a.test/page')}</strong>."),
+        ("comma_after_bold", f"<strong>see {link('https://a.test/y')}</strong>, then"),
+        ("colon_after_bold", f"<strong>Link: {link('https://a.test/x')}</strong>: details"),
+        ("stop_after_italic", f"<em>see {link('https://a.test/x')}</em>."),
+        ("stop_after_code", f"run <code>curl {link('https://a.test/x')}</code>."),
+    ):
+        check(f"md.js {name}: marks and punctuation stay outside the link",
+              out[name], f"<p>{want}</p>")
+    for i, mark in enumerate(_AFTER_AN_ADDRESS):
+        check(f"a {mark} after a bare address stays outside the link",
+              out[f"after{i}"], f"<p>See {link('https://a.test/x')}{mark} then</p>")
+    check("the same characters inside an address stay", hrefs["inside"],
+          ["https://a.test/v1.2/a?b=1,2;c:d!e&amp;f=g_h"])
+    check("an & at the end of an address stays whole", hrefs["amp_end"],
+          ["https://a.test/x?a=1&amp;"])
+    check("a link's address is taken as written", hrefs["as_written"],
+          ["https://a.test/x.", "https://a.test/y?"])
+    check("an apostrophe in a link's address is encoded", hrefs["apostrophe"],
+          ["https://en.wikipedia.org/wiki/McDonald%27s"])
+    check("an apostrophe in a bare address is encoded",
+          (hrefs["bare_apostrophe"], "McDonald&#39;s</a>." in out["bare_apostrophe"]),
+          (["https://a.test/McDonald%27s"], True))
+    check("a closing quote stays outside a bare address", hrefs["quoted"], ["https://a.test/x"])
 
 
 main()

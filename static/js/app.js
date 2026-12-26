@@ -76,7 +76,6 @@ const canEdit   = () => isOwner() || isUser();
 
 const FOLD_KEY  = 'argus.folded';
 const FOCUS_KEY = 'argus.focus';
-const HIST_KEY  = 'argus.selfKeyHistory';
 // Newest N per ticker — matches store.RESEARCH_HISTORY_LIMIT's intent
 // (bounded growth), kept independently since this cache lives in the
 // browser, not the server.
@@ -92,17 +91,17 @@ const HIST_LIMIT = 20;
    tier that by definition has no account to attach permanent history to. */
 function loadLocalHistory(sym) {
   try {
-    const all = JSON.parse(localStorage.getItem(HIST_KEY) || '{}');
+    const all = JSON.parse(localStorage.getItem(api.HIST_KEY) || '{}');
     return Array.isArray(all[sym]) ? all[sym] : [];
   } catch { return []; }
 }
 function saveLocalHistory(sym, mode, payload) {
   try {
-    const all = JSON.parse(localStorage.getItem(HIST_KEY) || '{}');
+    const all = JSON.parse(localStorage.getItem(api.HIST_KEY) || '{}');
     const list = Array.isArray(all[sym]) ? all[sym] : [];
     list.unshift({ mode, payload, created_at: new Date().toISOString() });
     all[sym] = list.slice(0, HIST_LIMIT);
-    localStorage.setItem(HIST_KEY, JSON.stringify(all));
+    localStorage.setItem(api.HIST_KEY, JSON.stringify(all));
   } catch { /* private mode, or storage full — history is a convenience, not core */ }
 }
 
@@ -347,12 +346,22 @@ function showTab(sym) {
   const t = state.tabs.find(x => x.sym === sym);
   if (!t) return;
   state.active = sym;
-  ui.clearOut();
-  $('out').innerHTML = t.html;
+  const host = state.busy && sym !== state.ticker ? freshHost() : $('out');
+  host.innerHTML = t.html;
   wireChartControls();
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
   ui.setStatus('COMPLETE', 'ok');
+}
+
+/* Empties the pane for a view or another tab and returns a box to draw it in.
+   A run still writing appends after the box, so the two can be told apart. */
+function freshHost() {
+  const box = el('div');
+  box.dataset.aside = '';
+  ui.clearOut();
+  $('out').appendChild(box);
+  return box;
 }
 
 function closeTab(sym) {
@@ -370,6 +379,8 @@ function openTab(sym) {
     if (state.tabs.length > 6) state.tabs.shift();
   }
   state.active = sym;
+  // The output goes in the research pane, so the panel must say so.
+  setViewChrome('research');
   ui.renderTabs(state.tabs, state.active, showTab, closeTab);
   ui.markSelected(sym);
 }
@@ -724,6 +735,35 @@ async function refreshTier() {
   } catch { /* display only — a failure here changes no entitlement */ }
 }
 
+/* Takes the book off the page and out of memory, keeping only the run just
+   made. The session is already gone, so paintAll() draws a visitor's page. */
+function forgetBook() {
+  const sym = state.ticker;
+  if (state.view === 'research' && state.active === sym) cacheTab(sym);
+  state.tabs = state.tabs.filter(t => t.sym === sym);
+  for (const t of state.tabs) {
+    // A view or another tab opened while the run was still writing.
+    const page = document.createElement('template');
+    page.innerHTML = t.html;
+    page.content.querySelectorAll('[data-aside]').forEach(n => n.remove());
+    t.html = page.innerHTML;
+  }
+
+  state.info = null;
+  state.portfolio = [];
+  state.totals = null;
+  state.profile = null;
+  ui.setGeoPriority([]);
+  ui.closeInspector();
+  $('insp-title').textContent = 'INSPECTOR://—';
+  $('insp-body').textContent = '';
+  paintAll();
+
+  setViewChrome('research');
+  if (state.tabs.length) showTab(sym);
+  else { state.active = null; ui.renderTabs([], null); ui.clearOut(); welcome(); }
+}
+
 /* used <= prevUsed covers both "nothing new" (a failed/skipped stage, or a
    duplicate refreshTier() call — see above) and "a refund put it back below
    where it was" (an already-billed run's mid-flight failure never refunds,
@@ -737,7 +777,8 @@ async function announceHrRunIfNew(prevUsed, hr) {
   if (hr.exhausted || used >= (hr.runs_total || 5)) {
     await ui.showHrFarewell();
     const done = await api.auth.signOut();
-    ui.renderKeyState('visitor', null);
+    // No reload: the result of this run is still to be read.
+    forgetBook();
     ui.toast(done ? 'Signed out — thanks again for taking a look.'
                   : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
              done ? 'success' : 'warn', done ? 4000 : 9000);
@@ -903,15 +944,10 @@ async function research(rawSym, { paid = true, question } = {}) {
           refreshTier();
         }
         else if (err.kind === 'expired') {
+          // endSession() is already taking the page to the landing.
           ui.pipeline.set(key, 'failed');
           state.run.cancelled = true;
-          ui.toast(err.message, 'error', 9000);
           markRemainingLocked(key, 'key expired');
-          // Never openConfig() here: that asks for an owner secret a guest was
-          // never given. Send them where a new credential actually comes from —
-          // which differs by who they were. api.auth still holds the pre-401
-          // tier; refreshing first would erase the only clue we have.
-          openLanding(api.auth.isOwner() ? 'unlock' : 'request');
         }
         else if (err.kind === 'forbidden') {
           ui.pipeline.set(key, 'failed');
@@ -1017,7 +1053,8 @@ async function runSelfKeyResearch(sym, question, o) {
   // THIS visitor's chosen provider, deliberately not state.provider (the
   // OPERATOR's configured one) — the modal's Groq/Perplexity note must
   // describe the key actually paying for the run.
-  const sel = await ui.showCostModal(sym, provider, { tier: 'owner' });
+  const signedIn = api.auth.has();
+  const sel = await ui.showCostModal(sym, provider, { tier: 'owner', ownKey: true });
   if (!sel) {
     for (const [k] of AI_MODULES) ui.pipeline.set(k, 'skipped');
     ui.pipeline.set('synthesis', 'skipped');
@@ -1027,6 +1064,11 @@ async function runSelfKeyResearch(sym, question, o) {
   }
   for (const [k] of AI_MODULES) if (!sel[k]) ui.pipeline.set(k, 'skipped');
   if (!sel.synthesis) ui.pipeline.set('synthesis', 'skipped');
+
+  // A customer's run needs no session on the server, so before spending their
+  // key, ask whether theirs ended while the dialog was open.
+  if (signedIn && !await api.auth.refresh()) return;
+  if (endingSession) return;
 
   const controller = new AbortController();
   state.run = { controller, cancelled: false };
@@ -1049,7 +1091,8 @@ async function runSelfKeyResearch(sym, question, o) {
 
       const head = document.createElement('div');
       head.className = 'r-head';
-      head.textContent = `${label}  ·  YOUR ${providerLabel} KEY`;
+      head.textContent = `${label}  ·  YOUR ${providerLabel} KEY`
+        + (data.provider === 'groq' ? ' · NO LIVE WEB' : '');
       o.appendChild(head);
       await typeBlock(o, data.output || '');
     } catch (err) {
@@ -1059,9 +1102,7 @@ async function runSelfKeyResearch(sym, question, o) {
       } else if (err.kind === 'expired') {
         ui.pipeline.set(modKey, 'failed');
         state.run.cancelled = true;
-        markRemainingLocked(modKey, 'signed out');
-        await api.auth.refresh();
-        openLanding('landing', views.SIGNIN_NOTES.expired);
+        markRemainingLocked(modKey, 'signed out');   // endSession() does the rest
       } else if (err.status === 403) {
         // ALLOW_BYOK_VISITORS got turned off mid-run, or never was on —
         // every remaining stage would hit the identical refusal.
@@ -1179,7 +1220,7 @@ async function runModelCourt(sym) {
     perplexity: !!state.health?.checks?.perplexity_key,
     gemini: !!state.health?.checks?.gemini_key,
   };
-  const keys = await ui.showModelCourtKeys(sym, isOwner() || tier() === 'hr', configured);
+  const keys = await ui.showModelCourtKeys(sym, tier(), configured);
   if (!keys) return;
 
   state.busy = true;
@@ -1682,6 +1723,9 @@ function wireHints() {
         hint.classList.add('hidden'); idx = -1;
         return;
       }
+      // A command may open a dialog at once, with the keyboard on CANCEL. Without
+      // this the same Enter would press it.
+      e.preventDefault();
       hint.classList.add('hidden');
       const v = input.value; input.value = '';
       runCommand(v);
@@ -1704,23 +1748,26 @@ const VIEW_LABEL = {
   profile:   'ARGUS://PROFILE',
 };
 
-async function showView(name) {
+function setViewChrome(name) {
   state.view = name;
   $$('.vb').forEach(b => b.classList.toggle('on', b.dataset.view === name));
   $('tabs').classList.toggle('hidden', name !== 'research');
   // The pane header is the only thing naming the current view once you scroll.
   const label = $('res-label');
   if (label) label.textContent = VIEW_LABEL[name] || 'ARGUS://RESEARCH';
+}
+
+async function showView(name) {
+  setViewChrome(name);
   ui.closeInspector();
 
-  const out = $('out');
   if (name === 'research') {
     ui.setStatus(state.active ? 'COMPLETE' : 'READY', state.active ? 'ok' : '');
     if (state.active) showTab(state.active); else { ui.clearOut(); welcome(); }
     return;
   }
   ui.setStatus(name.toUpperCase(), '');
-  out.innerHTML = '';
+  const out = freshHost();
 
   /* A visitor has no session, so both of these views would 401 and print an
      error. They are not doing anything wrong — they simply are not the owner —
@@ -1903,14 +1950,11 @@ function openConfig() {
      require_owner on the server. */
   ui.showConfigModal(api.auth.has(), api.auth.isOwner(), state.health?.checks, async (action) => {
     if (action === 'signout') {
-      const mine = isUser();
-      const done = await api.auth.signOut();
-      // Start over, so nothing of theirs stays on a screen someone else may use.
-      if (mine && done) { location.replace('/'); return; }
+      // Start over, so nothing stays on a screen someone else may use.
+      if (await api.auth.signOut()) { location.replace('/'); return; }
       ui.renderKeyState('visitor', null);
-      ui.toast(done ? 'Signed out. AI research is locked.'
-                    : 'Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
-               done ? 'success' : 'warn', done ? 3200 : 9000);
+      ui.toast('Could not confirm sign-out — the server did not respond. Close this browser to be safe.',
+               'warn', 9000);
       return;
     }
     views.showUnlock(async () => {
@@ -1944,6 +1988,23 @@ function openConfig() {
     onSelfKey: (own) => { state.selfKey = own; },
   });
 }
+
+/* ── Ended session ───────────────────────────────────────────────────────
+   Expired, revoked or suspended. The next person at this screen must find
+   neither the last one's data nor their AI key, so the page starts again. */
+let endingSession = false;
+window.addEventListener('argus:expired', async () => {
+  if (endingSession) return;
+  endingSession = true;
+  state.selfKey = null;
+  // A run holds the key it started with, so stop it before waiting on anything.
+  if (state.run) {
+    state.run.cancelled = true;
+    state.run.controller.abort();
+  }
+  await api.auth.signOut();               // clears the dead cookie, so this cannot repeat
+  location.replace('/?signin=expired');
+});
 
 /* ── Wiring ──────────────────────────────────────────────────────────── */
 

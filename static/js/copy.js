@@ -27,7 +27,7 @@ export const PRIVACY_NOTE =
   'Your email and note go to this terminal\'s owner, who uses them for one thing: '
   + 'deciding whether to give you access. They are kept in this server\'s database '
   + 'and may also reach the owner as a Telegram message. They are never sold, and '
-  + 'no automated email is ever sent. Ask the owner to delete them at any time.';
+  + 'no automated email is ever sent. To have your request removed, write to the owner.';
 
 /* What signing in means for a customer's data. Shown before they sign in and
    again under PROFILE. If a new kind of data is stored, or sent anywhere new,
@@ -41,10 +41,13 @@ export const ACCOUNT_PRIVACY = [
   'The owner sees your name, email and when you last signed in, and may get your '
   + 'email in a Telegram message when you first ask for access.',
   'When you run AI research, the ticker, your question and your holdings and '
-  + 'watchlist are sent to the AI provider whose key you use. That key stays in '
-  + 'this browser tab and is never saved.',
-  'DELETE MY ACCOUNT, under PROFILE, erases all of this straight away. Copies in '
-  + 'the server\'s database backups go when those backups expire.',
+  + 'watchlist are sent to the AI provider whose key you use. Your key is held in '
+  + 'this browser tab, goes to this server with each request to be passed to the '
+  + 'provider, and is not saved.',
+  'DELETE MY ACCOUNT, under PROFILE, erases your account\'s data from the database '
+  + 'straight away. Copies in database backups expire later. It does not erase '
+  + 'Telegram messages already sent, or the server\'s request log, which can '
+  + 'contain a question you typed for research.',
 ];
 
 /* What the numbers on screen actually are. Surfaced on the landing, in the
@@ -53,7 +56,8 @@ export const FRESHNESS_NOTE =
   'Market data comes from Yahoo Finance and is delayed, not real-time. AI '
   + 'research runs on Perplexity with live web search when configured, or falls '
   + 'back to Groq, which has no web access and answers from model knowledge that '
-  + 'may be months stale. Every research run states which provider produced it.';
+  + 'may be months stale. While it runs, research made without live web search '
+  + 'is labelled NO LIVE WEB.';
 
 /* Explains the guest allowance in the guest's own terms. Takes the live figures
    from GET /api/session so the wording can never disagree with the server. */
