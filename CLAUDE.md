@@ -1170,6 +1170,11 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   is up, so while the page believes it is signed in, `api.js` treats any 401, or
   `authenticated: false` from `GET /api/session`, as the end. The answers to
   signing in and out are not counted.
+- **Tabs share one cookie, so a page says whose it is.** `GET /api/session` gives
+  a page its mark (`page`), and `api.js` sends it back as `X-Argus-Page`. If the
+  browser's sign-in has changed since, the server refuses with `401 session_changed`
+  before the route runs, and the page starts again. Tabs also tell each other. A new
+  `fetch` must go through `request()` in `api.js`, or it skips this.
 - **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
   or sending anything new about them means changing it in the same commit.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket

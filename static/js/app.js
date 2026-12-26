@@ -1994,8 +1994,8 @@ function openConfig() {
    Expired, revoked or suspended. The next person at this screen must find
    neither the last one's data nor their AI key, so the page starts again. */
 let endingSession = false;
-window.addEventListener('argus:expired', async () => {
-  if (endingSession) return;
+function leavePage() {
+  if (endingSession) return false;
   endingSession = true;
   state.selfKey = null;
   // A run holds the key it started with, so stop it before waiting on anything.
@@ -2003,9 +2003,15 @@ window.addEventListener('argus:expired', async () => {
     state.run.cancelled = true;
     state.run.controller.abort();
   }
+  return true;
+}
+window.addEventListener('argus:expired', async () => {
+  if (!leavePage()) return;
   await api.auth.signOut();               // clears the dead cookie, so this cannot repeat
   location.replace('/?signin=expired');
 });
+// Somebody signed in or out in another tab. The cookie is theirs now, so leave it.
+window.addEventListener('argus:changed', () => { if (leavePage()) location.replace('/'); });
 
 /* ── Wiring ──────────────────────────────────────────────────────────── */
 

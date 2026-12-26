@@ -30,6 +30,7 @@ Hardening applied:
            Always returns 200 with {"status": "healthy"|"degraded", "checks": {...}}.
 """
 
+import hashlib
 import hmac
 import ipaddress
 import logging
@@ -313,6 +314,32 @@ def _opened_outside_the_page(request: Request) -> bool:
             and request.headers.get("sec-fetch-dest", "empty") != "empty")
 
 
+def _page_mark(token: str | None) -> str:
+    """Names the sign-in a page belongs to. Read off the cookie, so it costs no
+    database call, and hashed under its own label, so it is neither the session
+    nor what is stored of it."""
+    return hashlib.sha256(f"argus-page:{token}".encode()).hexdigest()[:16] if token else "none"
+
+
+def _another_sign_in(request: Request) -> dict | None:
+    """A page whose sign-in is no longer the browser's.
+
+    Tabs share one cookie. Without this, a tab left open by one person acts as
+    whoever signs in next: their holding goes to the first person's AI account.
+    A script or curl sends no X-Argus-Page. /api/session is how a page finds
+    out, signs in and signs out, so it is always answered.
+    """
+    page = request.headers.get("x-argus-page")
+    if not page or request.scope["path"] == "/api/session":
+        return None
+    now = _page_mark(request.cookies.get(SESSION_COOKIE))
+    if page == now:
+        return None
+    if now == "none":
+        return {"error": "your session has ended", "code": "session_expired"}
+    return {"error": "somebody else has signed in on this browser", "code": "session_changed"}
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     """Meter the request, then decorate whatever response comes back.
@@ -341,6 +368,8 @@ async def add_security_headers(request: Request, call_next):
         elif _opened_outside_the_page(request):
             response = JSONResponse(status_code=403, content={
                 "error": "Start research from the ARGUS page.", "code": "page_only"})
+        elif stale := _another_sign_in(request):
+            response = JSONResponse(status_code=401, content=stale)
         else:
             response = await call_next(request)
     else:
@@ -2209,7 +2238,7 @@ def api_session_create(request: Request, body: SessionBody, response: Response):
                    "guest": store.guest_usage(gk["id"]), "hr": None}
 
     _set_session_cookie(response, token, max_age, secure=_is_https(request))
-    return payload
+    return {**payload, "page": _page_mark(token)}
 
 
 def _set_session_cookie(response: Response, token: str, max_age: int, secure: bool) -> None:
@@ -2246,7 +2275,8 @@ def api_session_status(request: Request):
 
         {authenticated, tier: "owner"|"guest"|"hr"|"user"|null,
          guest: {...}|null, hr: {...}|null, user: {name, email}|null,
-         google: whether "Continue with Google" is set up here}
+         google: whether "Continue with Google" is set up here,
+         page: the mark a page sends back as X-Argus-Page; see _page_mark()}
 
     `tier` here is the EFFECTIVE tier shown to the browser, not the storage
     value — an HR preview-key session is stored as tier='guest' (see
@@ -2260,7 +2290,7 @@ def api_session_status(request: Request):
     """
     token = request.cookies.get(SESSION_COOKIE)
     out = {"authenticated": False, "tier": None, "guest": None, "hr": None,
-           "user": None, "google": google_login.enabled()}
+           "user": None, "google": google_login.enabled(), "page": _page_mark(token)}
     if accounts.is_customer_token(token):
         user = accounts.session_user(token)
         if user:

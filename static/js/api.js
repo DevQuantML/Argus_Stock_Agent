@@ -26,6 +26,7 @@ export const auth = {
   user: null,          // {name, email} — someone signed in with Google
   google: false,       // whether "Continue with Google" is set up on this server
   leaving: false,      // a sign-out is in flight, so a refusal is expected
+  page: null,          // the server's mark for the sign-in this page was drawn for, 'none' without one
 
   has()     { return auth.authenticated; },
   isOwner() { return auth.tier === 'owner'; },
@@ -72,6 +73,10 @@ export const auth = {
     auth.user  = (d && d.user) || null;
     // About the server, not the caller, so losing a session does not clear it.
     if (d && typeof d.google === 'boolean') auth.google = d.google;
+    if (d && d.page && d.page !== auth.page) {
+      auth.page = d.page;
+      tabs?.postMessage(d.page);
+    }
   },
 
   async refresh() {
@@ -111,7 +116,7 @@ export const auth = {
       const d = await request('/api/session', { method: 'POST', body: { key: String(key || '') } });
       // POST returns the same shape as GET, so the tier and allowance are known
       // immediately — no second round trip before painting the key chip.
-      auth._apply({ authenticated: true, tier: d.tier, guest: d.guest, hr: d.hr });
+      auth._apply({ authenticated: true, tier: d.tier, guest: d.guest, hr: d.hr, page: d.page });
       return { ok: true, tier: d.tier, guest: d.guest, hr: d.hr };
     } catch (err) {
       // A wrong key or a lockout ends nothing: ask who this browser still is.
@@ -139,12 +144,19 @@ export const auth = {
     } catch (err) {
       confirmed = Boolean(err && err.status === 401);   // already gone counts
     }
-    auth._apply(null);
+    auth._apply(confirmed ? { page: 'none' } : null);
     auth.leaving = false;
     if (confirmed) forgetLocalHistory();
     return confirmed;
   },
 };
+
+/* Every tab of a browser shares one sign-in. When it changes in one of them, the
+   others still show the last person's page and may hold their AI key, so they
+   start again too. The server refuses such a page as well: see _another_sign_in(). */
+const tabs = 'BroadcastChannel' in window ? new BroadcastChannel('argus-sign-in') : null;
+const changed = () => window.dispatchEvent(new CustomEvent('argus:changed'));
+if (tabs) tabs.onmessage = (e) => { if (auth.page && e.data !== auth.page) changed(); };
 
 /* A run stopped for want of a price arrives under the same code as a provider
    that is down, so only the server's wording tells them apart.
@@ -209,8 +221,8 @@ function describe(status, body) {
     // /api/session's own refusal for a key that has already burned all 5
     // runs — same 'expired' kind as guest_expired: the browser must show the
     // farewell/explain-why state, never the unlock dialog.
-    if (code === 'guest_expired' || code === 'session_expired' || code === 'hr_expired'
-        || code === 'hr_spent') {
+    if (code === 'guest_expired' || code === 'session_expired' || code === 'session_changed'
+        || code === 'hr_expired' || code === 'hr_spent') {
       return new ApiError(server || 'Your session has expired.',
                           { status, kind: 'expired', code, detail: extra });
     }
@@ -259,6 +271,8 @@ function sleepAbortable(ms, signal) {
 
 async function request(path, { method = 'GET', body = null, signal = null, headers: extra = null } = {}) {
   const headers = { ...(extra || {}) };
+  const page = auth.page;
+  if (page) headers['X-Argus-Page'] = page;
 
   // credentials:'same-origin' sends the HttpOnly session cookie. There is no
   // key to attach by hand any more — that is the point of the change. `extra`
@@ -309,13 +323,18 @@ async function request(path, { method = 'GET', body = null, signal = null, heade
 
   if (!res.ok) {
     const failed = describe(res.status, data);
-    if (!unlocking && !auth.leaving && (failed.kind === 'expired' || (signedIn && res.status === 401))) {
+    // Not when this very tab has unlocked since it asked.
+    if (failed.code === 'session_changed') { if (page === auth.page) changed(); }
+    else if (!unlocking && !auth.leaving && (failed.kind === 'expired' || (signedIn && res.status === 401))) {
       expired();
     }
     throw failed;
   }
   if (!data)   throw new ApiError('Server returned an empty response.', { status: res.status });
-  if (signedIn && path === '/api/session' && method === 'GET' && data.authenticated === false) expired();
+  if (path === '/api/session' && method === 'GET' && !auth.leaving) {
+    if (signedIn && data.authenticated === false) expired();
+    else if (page && page === auth.page && data.page !== page) changed();
+  }
 
   return data;
 }

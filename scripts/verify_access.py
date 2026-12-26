@@ -532,7 +532,7 @@ def main():
 
     s = rc.get("/api/session").json()
     check("GET /api/session returns exactly the contract keys",
-          sorted(s.keys()), ["authenticated", "google", "guest", "hr", "tier", "user"])
+          sorted(s.keys()), ["authenticated", "google", "guest", "hr", "page", "tier", "user"])
     check("...and a guest is not a customer", s["user"], None)
     check("...and a real guest's own 'hr' key is null",
           s["hr"], None)
