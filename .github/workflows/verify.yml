@@ -55,16 +55,22 @@ jobs:
       - run: python scripts/verify_copy_database.py
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
-      # The nightly backup: the script on its own, with the Postgres 16 tools this
-      # machine comes with, and then the image that runs it for real. When a new
-      # ubuntu-latest no longer has those tools, this must fail and not skip.
-      - run: python scripts/verify_backup.py
+      # The nightly backup, tested inside the image that runs it for real. That image
+      # has the Postgres 16 tools, whatever this machine comes with. Without them the
+      # harness must fail here and not skip.
+      - run: docker build -t argus-backup ops/backup
+      - name: python scripts/verify_backup.py, in the backup image
+        run: |
+          docker run --rm --network host -v "$PWD:/app:ro" -w /app \
+            -e DATABASE_URL -e REQUIRE_BACKUP_TOOLS --entrypoint bash argus-backup -ec '
+              apt-get update -qq
+              apt-get install -yqq --no-install-recommends procps python3-psycopg2 >/dev/null
+              python3 scripts/verify_backup.py'
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
           REQUIRE_BACKUP_TOOLS: "1"
-      - name: Back up and rehearse in the backup image
+      - name: One real backup and rehearsal with the image as it is
         run: |
-          docker build -t argus-backup ops/backup
           python -c "import store_postgres; store_postgres.bootstrap()"
           mkdir "$RUNNER_TEMP/backups"
           docker run --rm --network host -v "$RUNNER_TEMP/backups:/backups" \
