@@ -222,8 +222,10 @@ def delete_account(user_id: str) -> bool:
         if not rows:
             return False
         emails = rows[0]["email_norm"], rows[0]["email"].strip().lower()
-        run("UPDATE guest_keys SET label = ? WHERE label IN "
-            "(SELECT email FROM access_requests WHERE email_norm IN (?,?))", (REMOVED_LABEL, *emails))
+        # By address too, because a key can outlive its request. By the request as
+        # well, because LOWER() in SQLite knows only the letters A to Z.
+        run("UPDATE guest_keys SET label = ? WHERE LOWER(label) IN (?,?) OR label IN "
+            "(SELECT email FROM access_requests WHERE email_norm IN (?,?))", (REMOVED_LABEL, *emails, *emails))
         run("DELETE FROM access_requests WHERE email_norm IN (?,?)", emails)
         _, gone = run("DELETE FROM users WHERE id = ?", (user_id,))
     return gone > 0

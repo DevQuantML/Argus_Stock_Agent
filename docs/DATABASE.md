@@ -190,4 +190,6 @@ month without a break.
 **Backups:** Neon can undo only the last 6 hours, so set up the nightly copy in
 [`BACKUPS.md`](BACKUPS.md). Before anything risky, `copy_database.py` also makes a
 full copy into a second, empty Neon project: give it the live address as the old
-one.
+one. Delete that second project within 30 days. It keeps everybody who deletes their
+account from then on, and your privacy page promises that copies are gone within
+about 40 days.

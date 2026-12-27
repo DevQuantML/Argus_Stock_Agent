@@ -467,6 +467,8 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
         err.textContent = 'Too many attempts. Locked for ~15 min — the key may still be right.';
       } else if (res.status === 0) {
         err.textContent = 'Cannot reach the server. Is it still running?';
+      } else if (res.status >= 500) {
+        err.textContent = res.message;   // such as a database that is away: the key was never checked
       } else if (res.code === 'guest_expired') {
         err.textContent = res.message || 'That guest key has expired. Ask the owner for a new one.';
       } else if (res.code === 'hr_spent') {

@@ -37,7 +37,8 @@ gcloud config set project "$PROJECT"
 ```
 
 If the window closes before you are done, open it again and repeat these three,
-and `export DB_SECRET` from step 3.
+and `export DB_SECRET` from step 3. If you were in the middle of step 3, start that
+step again: what you pasted is gone.
 
 You can repeat any step. If a command says that something *already exists*, or that
 you already own it, it is there from an earlier try: go on with the next box. Only
@@ -129,8 +130,11 @@ printf '%s' "$BACKUP_PASSPHRASE" | gcloud secrets versions add argus-backup-pass
   Check it. This must say `SAME`:
 
   ```bash
-  if [ "$(gcloud secrets versions access latest --secret="$DB_SECRET")" = "$LIVE_DATABASE_URL" ]; then echo SAME; else echo DIFFERENT; fi
+  if [ -n "$LIVE_DATABASE_URL" ] && [ "$(gcloud secrets versions access latest --secret="$DB_SECRET")" = "$LIVE_DATABASE_URL" ]; then echo SAME; else echo DIFFERENT; fi
   ```
+
+  If it says `DIFFERENT`, repeat the box that starts with `read` and the one under
+  *already exists*, then check again.
 
 **If the address changes later:** when the job uses the site's own secret, there is
 nothing to do here, because it follows the site. Otherwise repeat the boxes for a plain
@@ -278,10 +282,15 @@ If it says that the location is not supported, use a nearby one in the
 `--location` line, and leave the `--uri` line as it is.
 
 If it says that the job **already exists**, the timer from an earlier try is still
-there, with its old settings. To replace it, delete it and paste the box above again:
+there, with its old settings. This gives it the new ones:
 
 ```bash
-gcloud scheduler jobs delete argus-backup-nightly --location="$REGION"
+gcloud scheduler jobs update http argus-backup-nightly \
+  --location="$REGION" \
+  --schedule="17 2 * * *" --time-zone="Etc/UTC" \
+  --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/argus-backup:run" \
+  --http-method=POST \
+  --oauth-service-account-email="argus-backup@$PROJECT.iam.gserviceaccount.com"
 ```
 
 Try the timer once. Two minutes later the list should show one more file.
@@ -366,43 +375,66 @@ one stays as it is until you switch.
    ```
 
    It lists every table with its number of rows. If it says that `the data IS
-   restored` and only the counting failed, go on with 6. After any other message
-   nothing was written: solve what it says and run it again.
+   restored` and only the counting failed, go on with 6. If you stopped it yourself,
+   delete the new project, make another one and start again at step 4. After any other
+   message nothing was written: solve what it says and run it again.
+
+   **Only want to look at the old data? Stop here.** Look around in the new project's
+   **SQL Editor**, then delete the **new** project and the folder (step 9). Leave out
+   steps 6, 7, 8 and 10: they put the old data live and delete the database you use now.
 
 6. Repeat what happened after the backup was made, because it is not in there. In
    Neon, open the **new** project → **SQL Editor**.
 
-   People who deleted their account since then are back, and must be deleted again.
-   If the old database still opens, run this in both projects:
+   **People who deleted their account** since then are back, and must be deleted
+   again. ARGUS left you a note about each of them, with the account number and the
+   time: `A customer deleted their account: ...`. Search for those words in Telegram.
+   If you have not set that up, search the log of your ARGUS service in Cloud Run.
+   [`ACCOUNTS.md`](ACCOUNTS.md#4-before-you-open-it-to-everyone) says more about these
+   notes.
+
+   For every note with a later time than the one in the backup's name, put the account
+   number in all three places and run this in the **new** project. A note too many does
+   no harm.
 
    ```sql
-   SELECT google_sub, created_at, suspended_at, email FROM users ORDER BY google_sub;
+   UPDATE guest_keys SET label = 'someone (request removed)' WHERE lower(label) IN
+     (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+   DELETE FROM access_requests WHERE email_norm IN
+     (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+   DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   `google_sub` is Google's number for a person. Go by that and never by the email,
-   which can change while the person stays. Two kinds of people left:
-
-   - whoever is in the new project and not in the old one
-   - whoever is in both with a different `created_at`. They came back later, and the
-     account they had deleted must not return. They will have to ask for access again.
-
-   If the old database no longer opens, find the ones you know of in the new project.
-
-   For each person who left, in the **new** project, with their number in both lines:
+   If the old database still opens, check that you missed nobody. **Skip this check if
+   you are restoring because the old database lost people:** they are missing there too,
+   and you would delete customers who never left. Run this in both projects:
 
    ```sql
-   DELETE FROM access_requests USING users WHERE users.google_sub = 'THEIR-GOOGLE-SUB' AND access_requests.email_norm IN (users.email_norm, lower(users.email));
-   DELETE FROM users WHERE google_sub = 'THEIR-GOOGLE-SUB';
+   SELECT id, suspended_at, email FROM users ORDER BY id;
    ```
 
-   Whoever has a `suspended_at` only in the old project was suspended since then. In
-   the new project:
+   `id` is the account number. Whoever is in the new project and not in the old one has
+   left: delete them in the same way. Go by the number and never by the email, which can
+   change while the person stays. Somebody who left and came back has a new number, and
+   has to ask for access again.
+
+   **People you suspended** since then are active again. If the old database still opens,
+   the list above shows who they are: they have a `suspended_at` only in the old project.
+   (For this, the list is safe to use even if you had to skip the check.) In the new
+   project:
 
    ```sql
-   UPDATE users SET suspended_at = now()::text WHERE google_sub = 'THEIR-GOOGLE-SUB';
+   UPDATE users SET suspended_at = now()::text WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   A key you revoked since then would work again. This cancels every guest key and
+   If the old database is gone, suspend them again on the site after step 7: **PROFILE**
+   → **ACCESS://ACCOUNTS**.
+
+   **Access requests** that you deleted since then are back too, and people you approved
+   since then have to be approved again. Do both on the site after step 7: **PROFILE** →
+   **ACCESS://REQUESTS**.
+
+   **Keys you revoked** since then would work again. This cancels every guest key and
    the preview key. You can issue new ones afterwards.
 
    ```sql
@@ -425,6 +457,10 @@ one stays as it is until you switch.
    ```bash
    rm -r ~/argus-restore
    ```
+
+10. Once the new database works, delete the old Neon project, within 30 days. It keeps
+    everybody who deletes their account from now on, and your privacy page promises
+    that copies are gone within about 40 days.
 
 This also works without Google, on any computer with Docker and the ARGUS files.
 Save your monthly copy as `~/argus-restore/backup.dump.gpg` instead of copying it in
