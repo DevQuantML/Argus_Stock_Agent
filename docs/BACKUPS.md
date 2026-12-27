@@ -391,8 +391,9 @@ one stays as it is until you switch.
    DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   If the old database still opens, check that you missed nobody. Run this in both
-   projects:
+   If the old database still opens, check that you missed nobody. **Skip this check if
+   you are restoring because the old database lost people:** they are missing there too,
+   and you would delete customers who never left. Run this in both projects:
 
    ```sql
    SELECT id, suspended_at, email FROM users ORDER BY id;
