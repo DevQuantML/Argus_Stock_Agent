@@ -89,9 +89,14 @@ so for up to 30 days, unless you SUSPEND them.
   it when they expire.
 - Keep the notes about deleted accounts. Each deletion puts one line in the server
   log, and sends it to you on Telegram if that is set up: the account number and
-  the time, not who it was. A backup from before that time brings the account back,
-  so after restoring one, delete the account again. Put the number in both places
-  below and run this in the restored database (at Neon: **SQL Editor**).
+  the time, not who it was. Without Telegram that line is the only record, and
+  Cloud Run keeps its log for 30 days unless you change that. So set up Telegram
+  (`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, explained in `.env.example`), or
+  copy each line somewhere safe within the 30 days.
+
+  You need the notes because a backup from before the deletion brings the account
+  back. After restoring one, delete the account again: put the number in both
+  places below and run this in the restored database (at Neon: **SQL Editor**).
 
   ```sql
   DELETE FROM access_requests WHERE email_norm IN

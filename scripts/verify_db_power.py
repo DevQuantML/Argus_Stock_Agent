@@ -39,6 +39,7 @@ Run:  python scripts/verify_db_power.py
 Exit: 0 all passed (or Postgres half skipped), 1 any failed
 """
 import asyncio
+import inspect
 import logging
 import os
 import socket
@@ -203,6 +204,93 @@ check("an Admin API failure returns False instead of raising", db_power.request_
 check("policy() reports None when the API is unreachable", db_power.policy(), None)
 
 # ═══════════════════════════════════════════════════════════════════════════
+section("DB_LAZY_START — when it counts, and the addresses it accepts")
+import psycopg2  # noqa: E402
+
+import store_postgres as sp  # noqa: E402  (importing it connects to nothing)
+
+os.environ["DB_AUTOSLEEP"], os.environ["DB_LAZY_START"] = "", "1"
+sp.DATABASE_URL = "postgresql://u:p@a.example/db"
+check("on with DB_LAZY_START=1 and an address", sp.lazy_start(), True)
+os.environ["DB_AUTOSLEEP"] = "1"
+check("off with DB_AUTOSLEEP on", sp.lazy_start(), False)
+os.environ["DB_AUTOSLEEP"] = ""
+for value in ("", "0", "true"):
+    os.environ["DB_LAZY_START"] = value
+    check(f"off with DB_LAZY_START={value!r}", sp.lazy_start(), False)
+os.environ["DB_LAZY_START"] = "1"
+sp.DATABASE_URL = ""
+check("off without an address", sp.lazy_start(), False)
+
+MALFORMED = {
+    "a scheme without its colon": "postgresql//argus:PLANTEDPASSWORD@a.example/planteddb",
+    "a password with a slash in it": "postgresql://argus:PLANTEDPASSWORD/x@a.example/planteddb",
+    "a password with an @ in it": "postgresql://argus:x@PLANTEDPASSWORD@a.example/planteddb",
+    "a database name with an @ in it": "postgresql://argus/PLANTEDPASSWORD@a.example/planteddb",
+    "no host": "postgresql://argus:PLANTEDPASSWORD@/planteddb",
+    "no host, as key=value": "dbname=planteddb user=argus password=PLANTEDPASSWORD",
+    "one of two hosts missing": "postgresql://argus:PLANTEDPASSWORD@a.example,/planteddb",
+    "nothing but a scheme": "postgresql://",
+    "a space in front": " postgresql://argus:PLANTEDPASSWORD@a.example/planteddb",
+    "a space at the end": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb ",
+    "a line break at the end": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb\n",
+    "a line break at the end, as key=value":
+        "host=a.example dbname=planteddb password=PLANTEDPASSWORD\n",
+    "a line break in the middle": "postgresql://argus:PLANTEDPASSWORD@a.example/planted\ndb",
+    "a space before the host": "postgresql://argus:PLANTEDPASSWORD@ a.example/planteddb",
+    "a tab in the password": "postgresql://argus:PLANTED\tPASSWORD@a.example/planteddb",
+    "an encoded line break in the password": "postgresql://argus:PLANTEDPASSWORD%0A@a.example/planteddb",
+    "a space inside a quoted host": "host='a .example' dbname=planteddb password=PLANTEDPASSWORD",
+    "a misspelt sslmode": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb?sslmode=requre",
+    "an empty sslmode": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb?sslmode=",
+    "a port that is too high": "postgresql://argus:PLANTEDPASSWORD@a.example:65536/planteddb",
+    "port 0": "postgresql://argus:PLANTEDPASSWORD@a.example:0/planteddb",
+}
+NEON = "ep-some-name-123456{}.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+WELL_FORMED = {
+    "Neon, direct": "postgresql://neondb_owner:npg_x@" + NEON.format(""),
+    "Neon, pooled": "postgresql://neondb_owner:npg_x@" + NEON.format("-pooler"),
+    "a Cloud SQL socket": "postgresql://u:p@/db?host=/cloudsql/proj:region:inst",
+    "IPv6": "postgresql://u:p@[2001:db8::1]:5432/db",
+    "an encoded password": "postgresql://u:p%40a%2Fb%20c%3A@a.example/db",
+    "the short scheme": "postgres://u:p@a.example:65535/db",
+    "key=value": "host=a.example port=5432 dbname=db user=u password=p",
+    "key=value with a quoted password": "host=a.example dbname=db user=u password='p @/ q'",
+    "key=value with only a numeric address": "hostaddr=192.0.2.1 dbname=db",
+    "options": "postgresql://u:p@a.example/db?options=-c%20statement_timeout%3D5s",
+    "two hosts": "postgresql://u:p@a.example,b.example:5432,5433/db",
+    "no port or password": "postgresql://u@a.example/db",
+    **{f"sslmode={m}": f"postgresql://u:p@a.example/db?sslmode={m}"
+       for m in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")},
+}
+
+
+def start_up(url):
+    """(what start-up says about `url`, connections it tried)."""
+    tried, real = [], psycopg2.connect
+    psycopg2.connect = lambda *a, **k: tried.append(1)
+    sp.DATABASE_URL = url
+    try:
+        sp.bootstrap()
+        return "starts", len(tried)
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}", len(tried)
+    finally:
+        psycopg2.connect = real
+
+
+for label, url in MALFORMED.items():
+    said, tried = start_up(url)
+    check(f"{label} stops the start-up, without a connection",
+          (said.split(":")[0], tried), ("RuntimeError", 0))
+    check("...and without repeating the address",
+          [w for w in ("PLANTED", "planted", "a.example") if w in said], [])
+for label, url in WELL_FORMED.items():
+    check(f"{label}: starts, without a connection", start_up(url), ("starts", 0))
+sp.DATABASE_URL = os.environ["DB_LAZY_START"] = ""
+os.environ["DB_AUTOSLEEP"] = "1"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Postgres half — needs a real database
 def _postgres_url():
     url = os.environ.get("DATABASE_URL")
@@ -221,9 +309,6 @@ if URL is None:
 else:
     os.environ["DATABASE_URL"] = URL
     os.environ["IDLE_CHECK_TOKEN"] = "idle-token-for-tests-only"
-    import psycopg2
-
-    import store_postgres as sp  # noqa: E402
 
     DEAD_URL = "postgresql://postgres@127.0.0.1:1/postgres"   # nothing listens on :1
 
@@ -498,6 +583,23 @@ else:
             self._listener.close()
             self._open = []
 
+    def refusing_server(message):
+        """A port that turns every login down the way Postgres does; returns the port."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            while True:
+                caller, _ = listener.accept()
+                # First an offer to encrypt, which is declined, then the login itself.
+                while (hello := caller.recv(4096)) and hello[4:8] in (b"\x04\xd2\x16\x2f", b"\x04\xd2\x16\x30"):
+                    caller.sendall(b"N")
+                fields = b"SFATAL\0VFATAL\0C28P01\0M" + message.encode() + b"\0\0"
+                caller.sendall(b"E" + (len(fields) + 4).to_bytes(4, "big") + fields)
+                caller.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1]
+
     class Clock:
         """The time module, with a monotonic clock that is moved on, not waited for."""
         ahead = 0.0
@@ -514,12 +616,13 @@ else:
         def emit(self, record):
             logged.append(self.format(record))      # a traceback included
 
-    attempts = []
+    attempts, opened = [], []
     real_pg_connect = psycopg2.connect
 
     def counting(*a, **k):
         attempts.append(1)
-        return real_pg_connect(*a, **k)
+        opened.append(real_pg_connect(*a, **k))
+        return opened[-1]
 
     def got(fn):
         """What fn returns, or the name of what it raises."""
@@ -551,19 +654,6 @@ else:
     reset_wake_cooldown()
     PLANTED = "postgresql://argus:PLANTEDPASSWORD@127.0.0.1:1/planteddb"
 
-    section("DB_LAZY_START — when it counts")
-    begin(DEAD_URL)
-    check("on with DB_LAZY_START=1 and an address", got(lambda: sp.lazy_start()), True)
-    for value in ("", "0", "true"):
-        os.environ["DB_LAZY_START"] = value
-        check(f"off with DB_LAZY_START={value!r}", got(lambda: sp.lazy_start()), False)
-    begin("")
-    check("off without an address", got(lambda: sp.lazy_start()), False)
-    begin(DEAD_URL)
-    os.environ["DB_AUTOSLEEP"] = "1"
-    check("off with DB_AUTOSLEEP on", got(lambda: sp.lazy_start()), False)
-    os.environ.pop("DB_AUTOSLEEP")
-
     section("DB_LAZY_START — start-up")
     begin(DEAD_URL)
     check("start-up succeeds without a database", got(sp.bootstrap), None)
@@ -577,28 +667,6 @@ else:
           (len(sp.positions()) > 0, len(attempts)), (True, 1))
     check("...once", (answers(), len(attempts)), ("ok", 1))
     check("...with the seed marker", len(sp._rows("SELECT 1 FROM meta WHERE key='seeded'")), 1)
-
-    MALFORMED = {
-        "a scheme without its colon": "postgresql//argus:PLANTEDPASSWORD@host/planteddb",
-        "a password with a slash in it": "postgresql://argus:PLANTEDPASSWORD/x@host/planteddb",
-        "a password with an @ in it": "postgresql://argus:x@PLANTEDPASSWORD@host/planteddb",
-    }
-    for label, url in MALFORMED.items():
-        begin(url)
-        logged.clear()
-        try:
-            sp.bootstrap()
-            said = "started"
-        except Exception as exc:  # noqa: BLE001
-            said = f"{type(exc).__name__} {exc}"
-        check(f"{label} stops the start-up", said.split()[0], "RuntimeError")
-        check("...without a connection", len(attempts), 0)
-        check("...and without repeating the address",
-              [w for w in ("PLANTED", "planted") if w in said + " ".join(logged)], [])
-    for url in ("postgresql://u:p@/db?host=/cloudsql/p:r:i", "postgresql://u:p@a.example:5432/db",
-                "host=a.example dbname=db", "postgresql://u:p@a.example,b.example:1,2/db"):
-        begin(url)
-        check(f"a well-formed address starts: {url}", got(sp.bootstrap), None)
 
     section("DB_LAZY_START — the database is not there at first use")
     begin(PLANTED)
@@ -637,6 +705,39 @@ else:
     check("...but the log does say the database cannot be reached",
           any("database" in m and "reached" in m for m in logged), True)
     check("Cloud SQL was never asked to start anything", fake.calls, [])
+
+    REFUSED = "the database refused the user name or password"
+    check("...and names no cause it does not know", any(REFUSED in m for m in logged), False)
+    WRONG_LOGIN = ("postgresql://argus:PLANTEDPASSWORD@127.0.0.1:%d/planteddb"
+                   % refusing_server('password authentication failed for user "argus"'))
+    begin(WRONG_LOGIN)
+    logged.clear()
+    check("a refused login is unreachable too", answers(), "DatabaseUnreachable")
+    check("...and the log says that it was refused, once",
+          [REFUSED in m for m in logged if "database" in m], [True])
+    check("...in none of the driver's words",
+          [w for w in ("authentication", "argus:", '"argus"', "PLANTED", "planted", "127.0.0.1", "FATAL")
+           if w in "\n".join(logged)], [])
+
+    section("a database that answers but cannot be used")
+    for label, option, error, words in (
+            ("read-only", "default_transaction_read_only=on", "ReadOnlySqlTransaction", "cannot execute"),
+            ("a login that may not create tables", "role=pg_monitor", "InsufficientPrivilege", "permission")):
+        unusable = psycopg2.extensions.make_dsn(URL, options=f"-c {option}")
+        with real_pg_connect(URL) as c, c.cursor() as cur:
+            cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
+                        "GRANT USAGE ON SCHEMA public TO PUBLIC;")       # as in a new database
+        begin(unusable)
+        logged.clear()
+        opened.clear()
+        check(f"{label}, DB_LAZY_START=1: unreachable", answers(), "DatabaseUnreachable")
+        check("...remembered like the rest", (answers(), len(attempts)), ("DatabaseUnreachable", 1))
+        check("...with the connection closed", [bool(c.closed) for c in opened], [True])
+        check("...and one log line of its own, naming the kind of error",
+              [error in m and "reached" not in m for m in logged if "database" in m], [True])
+        check("...in none of the driver's words", any(words in m for m in logged), False)
+        begin(unusable, lazy="")
+        check(f"{label}, setting off: start-up raises the driver's own error", got(sp.bootstrap), error)
 
     section("DB_LAZY_START — the database goes away after having worked")
     relay = Relay()
@@ -785,6 +886,38 @@ else:
     check("when the database is back, both are still signed in", tiers(), ["owner", "user"])
     check("Cloud SQL was never asked to start anything", fake.calls, [])
 
+    begin(psycopg2.extensions.make_dsn(URL, options="-c default_transaction_read_only=on"))
+    check("a read-only database gets the same answer", told(people["owner"].get("/api/positions")),
+          (503, SORRY, "60", None, None))
+
+    section("a connection lost while the owner's research runs")
+    ticker, sample = next(iter(sp.MY_PORTFOLIO.items()))
+    os.environ["PERPLEXITY_API_KEY"] = "pplx-" + "s" * 40
+    real_metrics = pr.get_quant_metrics
+
+    def cut(t):
+        with real_pg_connect(URL) as c, c.cursor() as cur:
+            cur.execute("SELECT pg_terminate_backend(%s)", (sp._conn.get_backend_pid(),))
+        return real_metrics(t)
+
+    for lazy, label in (("1", "DB_LAZY_START=1"), ("", "setting off")):
+        begin(URL, lazy=lazy)
+        sp.upsert_position(ticker, {"shares": 777})
+        shown = []
+        for metrics in (real_metrics, cut):
+            pr.get_quant_metrics = metrics
+            pr._local_cache.clear()
+            r = people["visitor"].get(f"/api/research/{ticker}",
+                                      headers={"X-Agent-Key": os.environ["AGENT_SECRET"]})
+            shown.append((r.status_code, reply(r).get("report"),
+                          ((reply(r).get("stock") or {}).get("my_position") or {}).get("shares")))
+        check(f"{label}: normally the result shows the holding", shown[0], (200, "stand-in reply", 777))
+        check("...and when it could not be read, none, not the sample from config.py",
+              shown[1], (200, "stand-in reply", None))
+    check("(the sample does hold another number)", sample.get("shares") not in (None, 777), True)
+    pr.get_quant_metrics = real_metrics
+    os.environ["PERPLEXITY_API_KEY"] = ""
+
     section("DB_LAZY_START — a database that accepts and never answers")
     relay.stop()
     relay.silent = True
@@ -799,15 +932,20 @@ else:
                 app=api.app, raise_app_exceptions=False),
                                      base_url="http://testserver") as browser:
             start = time.monotonic()
-            stuck = asyncio.create_task(browser.get(
-                "/api/positions", headers={"Cookie": f"{api.SESSION_COOKIE}={token}"}))
+            # One route behind each of require_session, require_owner and require_auth.
+            stuck = [asyncio.create_task(browser.get(
+                path, headers={"Cookie": f"{api.SESSION_COOKIE}={token}"}))
+                for path in ("/api/positions", "/api/admin/requests", "/api/research/AAPL/report")]
             await asyncio.sleep(0.2)
             page = await browser.get("/health")
             took = time.monotonic() - start
-            return page.status_code, took < 1.5, (await stuck).status_code
+            return page.status_code, took < 1.5, [(await s).status_code for s in stuck]
 
-    check("a visitor is served while a signed-in person waits for it",
-          asyncio.run(visitor_meanwhile()), (200, True, 503))
+    check("a visitor is served while signed-in people wait for it",
+          asyncio.run(visitor_meanwhile()), (200, True, [503] * 3))
+    check("no sign-in check waits on the event loop",
+          [f.__name__ for f in (api.require_auth, api.require_owner, api.require_session)
+           if inspect.iscoroutinefunction(f)], [])
     sp._LIMITS["connect_timeout"] = real_limit
     relay.stop()
 
@@ -844,21 +982,37 @@ else:
     starts = {
         ("no database, DB_LAZY_START=1", 0): {"DATABASE_URL": PLANTED, "DB_LAZY_START": "1"},
         ("no database, setting off", 1): {"DATABASE_URL": DEAD_URL},
+        ("a password with a slash in it, setting off", 1):
+            {"DATABASE_URL": MALFORMED["a password with a slash in it"]},
+        ("a refused login, setting off", 1): {"DATABASE_URL": WRONG_LOGIN},
         ("no database, DB_AUTOSLEEP and DB_LAZY_START", 0):
             {"DATABASE_URL": DEAD_URL, "DB_LAZY_START": "1", "DB_AUTOSLEEP": "1"},
-        **{(f"{label}, DB_LAZY_START=1", 1): {"DATABASE_URL": url, "DB_LAZY_START": "1"}
-           for label, url in MALFORMED.items()},
+        **{(f"{label}, DB_LAZY_START=1", 1): {"DATABASE_URL": MALFORMED[label], "DB_LAZY_START": "1"}
+           for label in ("a scheme without its colon", "a password with a slash in it",
+                         "a password with an @ in it")},
     }
-    running = {k: subprocess.Popen([sys.executable, "-c", "import api"], cwd=ROOT, text=True,
-                                   env={**os.environ, **env},
+    # The real command where the start-up has to fail; where it succeeds that would
+    # go on serving, so there it is the import, which is what connects.
+    serve = ["-m", "uvicorn", "api:app", "--port", "0", "--workers", "1", "--no-proxy-headers"]
+    running = {k: subprocess.Popen([sys.executable, *(serve if k[1] else ["-c", "import api"])],
+                                   cwd=ROOT, text=True, env={**os.environ, **env},
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                for k, env in starts.items()}
     for (label, want), process in running.items():
-        said = process.communicate(timeout=60)[0]
+        try:
+            said = process.communicate(timeout=60)[0]
+        except subprocess.TimeoutExpired:
+            process.kill()
+            said = process.communicate()[0]
         check(f"{label}: {'refuses to start' if want else 'starts'}", process.returncode, want)
-        check("...says so in one clear line" if want else "...without complaint",
-              "server cannot start" in said, bool(want))
-        check("...and prints no part of the address", "PLANTED" in said or "planteddb" in said, False)
+        check("...says so" if want else "...without complaint", "server cannot start" in said, bool(want))
+        check("...prints no part of the address, none of the driver's words and no traceback",
+              [w for w in ("PLANTED", "planteddb", "127.0.0.1", "a.example", "invalid integer",
+                           "Connection refused", "authentication", "Traceback") if w in said], [])
+        if "setting off" in label:
+            check("...names the kind of error", "OperationalError" in said, True)
+            check("...and the cause only where it is a refused login",
+                  REFUSED in said, "refused login" in label)
 
 # ═══════════════════════════════════════════════════════════════════════════
 print()

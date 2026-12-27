@@ -188,14 +188,22 @@ except Exception as _bootstrap_exc:
     # A failure here means the DB cannot be created or opened. uvicorn would
     # otherwise surface a raw SQLite traceback buried in its import output.
     # Exit loudly with a single actionable line instead.
-    logger.critical(
-        "Fatal: store.bootstrap() failed — server cannot start.\n"
-        "  Check the path set by ARGUS_DB (default: argus.db next to store.py),\n"
-        "  ensure the directory exists and is writable.\n"
-        "  Underlying error: %s",
-        _bootstrap_exc,
-    )
-    raise SystemExit(1) from _bootstrap_exc
+    if os.getenv("DATABASE_URL"):
+        logger.critical(
+            "Fatal: the database could not be opened — server cannot start.\n"
+            "  Check DATABASE_URL, and that the database is running.\n"
+            "  Underlying error: %s",
+            store_postgres.reason(_bootstrap_exc),     # never the driver's own words
+        )
+    else:
+        logger.critical(
+            "Fatal: store.bootstrap() failed — server cannot start.\n"
+            "  Check the path set by ARGUS_DB (default: argus.db next to store.py),\n"
+            "  ensure the directory exists and is writable.\n"
+            "  Underlying error: %s",
+            _bootstrap_exc,
+        )
+    raise SystemExit(1) from None      # `from` it, and a traceback could print it
 
 # The Telegram reply listener (approve-by-replying-with-the-email) starts
 # here rather than at import time. FastAPI's lifespan only runs when the ASGI

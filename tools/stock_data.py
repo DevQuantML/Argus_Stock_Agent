@@ -39,18 +39,22 @@ def _live_book() -> tuple[dict, dict]:
     store.positions() and store.watchlist() are documented as returning the
     config shape, so callers below are unchanged.
 
-    Falls back to the seed only when the database cannot be read at all, which
-    is the CLI path: main.py never calls store.bootstrap(), so the tables may
-    not exist. Returning the seed there is better than failing outright, and it
-    matches what the CLI has always shown.
+    Falls back to the seed only where there is no store at all. One that cannot
+    be read shows nothing: the samples would pass for the owner's real holdings.
+    It does not raise either, because the caller is in the middle of a research
+    run. (The CLI needs no fallback. main.py never calls store.bootstrap(), but
+    the store creates its tables on first use, and an unseeded book is empty.)
     """
     try:
         import store
+    except ImportError:
+        return MY_PORTFOLIO, WATCHLIST
+    try:
         return store.positions(), store.watchlist()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("_live_book: store unavailable (%s), using config seed",
-                     type(exc).__name__)
-        return MY_PORTFOLIO, WATCHLIST
+        logger.warning("_live_book: the book could not be read (%s) — showing no holdings",
+                       type(exc).__name__)
+        return {}, {}
 
 
 def _safe_float(value, default=None):

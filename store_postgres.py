@@ -212,8 +212,8 @@ _now = lambda: datetime.now(timezone.utc).isoformat()
 # DatabaseUnavailable, which the browser retries, and activity is recorded.
 #
 # What DB_LAZY_START alone changes: start-up makes no connection, a database
-# that cannot be reached raises DatabaseUnreachable, and a failed attempt to
-# connect answers everybody for the next _RETRY_AFTER_FAILURE seconds.
+# that cannot be reached or used raises DatabaseUnreachable, and a failed attempt
+# to connect answers everybody for the next _RETRY_AFTER_FAILURE seconds.
 
 _last_ok = 0.0        # monotonic time _conn was last confirmed usable
 _last_touch = 0.0     # monotonic time the last_active marker was last written
@@ -246,15 +246,43 @@ def _bad_address() -> RuntimeError:
     return RuntimeError("DATABASE_URL is not a valid Postgres address (postgresql://...)")
 
 
+_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+
+
 def _check_address() -> None:
     """Refuse a malformed DATABASE_URL without using the network."""
     try:
         parts = psycopg2.extensions.parse_dsn(DATABASE_URL)
     except psycopg2.ProgrammingError:
         raise _bad_address() from None
-    # Part of a password that has a / or an @ in it is read as the port or host.
-    if "@" in parts.get("host", "") or not re.fullmatch(r"[\d,]*", parts.get("port", "")):
+    host, database = parts.get("host", ""), parts.get("dbname", "")
+    is_url = DATABASE_URL.startswith(("postgresql://", "postgres://"))
+    if (
+        # Pasted along with it. An address of the key=value kind has spaces of its
+        # own, and both kinds can hold one in a password that is encoded or quoted.
+        DATABASE_URL != DATABASE_URL.strip()
+        or (is_url and re.search(r"\s", DATABASE_URL))
+        or any(re.search(r"\s", parts.get(k, "")) for k in ("host", "port", "user", "dbname"))
+        or any(re.search(r"[\r\n]", value) for value in parts.values())
+        # Without a host libpq looks for a database on this machine.
+        or not (all(host.split(",")) or parts.get("hostaddr"))
+        # Part of a password that has a / or an @ in it is read as one of these.
+        or "@" in host + database
+        or not all(re.fullmatch(r"[0-9]{1,5}", p) and 0 < int(p) < 65536
+                   for p in parts.get("port", "").split(",") if p)
+        or parts.get("sslmode", "require") not in _SSL_MODES
+    ):
         raise _bad_address()
+
+
+def reason(exc: Exception) -> str:
+    """`exc` in words that are safe to log. Never psycopg2's own: those name the
+    address, and can hold part of the password."""
+    if isinstance(exc, RuntimeError):        # raised in this file
+        return str(exc)
+    refused = "password authentication failed" in str(exc)
+    return type(exc).__name__ + (
+        ": the database refused the user name or password" if refused else "")
 
 
 def _refuse_while_down() -> None:
@@ -262,12 +290,12 @@ def _refuse_while_down() -> None:
         raise DatabaseUnreachable()
 
 
-def _not_reached() -> DatabaseUnreachable:
-    """An attempt to connect has failed in DB_LAZY_START mode. Raise it `from
-    None`, and log no more than this: psycopg2's own words name the address."""
+def _not_usable(message: str, exc: Exception) -> DatabaseUnreachable:
+    """An attempt to connect has failed in DB_LAZY_START mode. Raise it `from None`,
+    so that nothing prints `exc`; see reason()."""
     global _down_until
     _down_until = time.monotonic() + _RETRY_AFTER_FAILURE
-    logger.warning("the database could not be reached — check it, and DATABASE_URL")
+    logger.warning(message, reason(exc))
     return DatabaseUnreachable()
 
 
@@ -335,11 +363,12 @@ def _connect():
         _refuse_while_down()     # for those who waited for _lock during a failed attempt
         try:
             conn = _open()
-        except psycopg2.OperationalError as exc:
-            if db_power.enabled():
-                raise DatabaseUnavailable() from exc
+        except psycopg2.Error as exc:
             if lazy_start():
-                raise _not_reached() from None
+                raise _not_usable("the database could not be reached (%s) — check it, "
+                                  "and DATABASE_URL", exc) from None
+            if db_power.enabled() and isinstance(exc, psycopg2.OperationalError):
+                raise DatabaseUnavailable() from exc
             raise
         conn.autocommit = False
         try:
@@ -378,15 +407,18 @@ def _connect():
                     _seed(cur)
             conn.commit()
             _seed_done = True
-        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+        except psycopg2.Error as exc:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
-            if db_power.enabled():
-                raise DatabaseUnavailable() from exc
             if lazy_start():
-                raise _not_reached() from None
+                raise _not_usable("the database answered but cannot be used (%s) — ARGUS has "
+                                  "to be allowed to write to it and to create its tables",
+                                  exc) from None
+            if db_power.enabled() and isinstance(
+                    exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+                raise DatabaseUnavailable() from exc
             raise
         _conn = conn
     _last_ok = time.monotonic()

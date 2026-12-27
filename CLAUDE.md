@@ -1204,7 +1204,8 @@ Whoever waits on the database makes everybody wait.
   down either.** Opt-in, for Neon; `DB_AUTOSLEEP` wins when both are on. Start-up
   makes no connection and refuses only a malformed address. The first call that
   needs the database connects, creates the tables and seeds.
-  - A database that cannot be reached raises `DatabaseUnreachable`, a subclass of
+  - A database that cannot be reached, or that answers but cannot be used
+    (read-only, no right to create tables), raises `DatabaseUnreachable`, a subclass of
     `DatabaseUnavailable`, so the `except DatabaseUnavailable: raise` rule under
     "Database sleep" covers it. The answer is a 503 with code `db_unreachable` and
     **no** `X-Argus-DB`: that header makes the browser retry for 12 minutes.
@@ -1219,8 +1220,8 @@ Whoever waits on the database makes everybody wait.
   the database breaks that.
 - **`psycopg2.ProgrammingError` on connect quotes the whole address, password
   included.** Never log or print it. An `OperationalError` names the host, and part
-  of the password when that has a `/` or an `@` in it, so `DB_LAZY_START` raises
-  its own error `from None` and logs a fixed line.
+  of the password when that has a `/` or an `@` in it. Log `store_postgres.reason(exc)`
+  instead, and raise `from None` where a traceback could print the original.
 
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 
