@@ -32,6 +32,7 @@ Hardening applied:
 
 import hashlib
 import hmac
+import html
 import ipaddress
 import logging
 import os
@@ -40,10 +41,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 # Load .env before anything else
 try:
@@ -88,7 +89,7 @@ import accounts
 import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
-from db_power import DatabaseUnavailable
+from db_power import DatabaseUnavailable, DatabaseUnreachable
 from tools import fx, google_login
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
@@ -188,14 +189,22 @@ except Exception as _bootstrap_exc:
     # A failure here means the DB cannot be created or opened. uvicorn would
     # otherwise surface a raw SQLite traceback buried in its import output.
     # Exit loudly with a single actionable line instead.
-    logger.critical(
-        "Fatal: store.bootstrap() failed — server cannot start.\n"
-        "  Check the path set by ARGUS_DB (default: argus.db next to store.py),\n"
-        "  ensure the directory exists and is writable.\n"
-        "  Underlying error: %s",
-        _bootstrap_exc,
-    )
-    raise SystemExit(1) from _bootstrap_exc
+    if os.getenv("DATABASE_URL"):
+        logger.critical(
+            "Fatal: the database could not be opened — server cannot start.\n"
+            "  Check DATABASE_URL, and that the database is running.\n"
+            "  Underlying error: %s",
+            store_postgres.reason(_bootstrap_exc),     # never the driver's own words
+        )
+    else:
+        logger.critical(
+            "Fatal: store.bootstrap() failed — server cannot start.\n"
+            "  Check the path set by ARGUS_DB (default: argus.db next to store.py),\n"
+            "  ensure the directory exists and is writable.\n"
+            "  Underlying error: %s",
+            _bootstrap_exc,
+        )
+    raise SystemExit(1) from None      # `from` it, and a traceback could print it
 
 # The Telegram reply listener (approve-by-replying-with-the-email) starts
 # here rather than at import time. FastAPI's lifespan only runs when the ASGI
@@ -257,6 +266,19 @@ async def _database_waking(_request: Request, exc: DatabaseUnavailable):
         content={"error": "ARGUS's database is waking up — this can take up to 10 minutes.",
                  "code": "db_waking", "retry_after": exc.retry_after},
         headers={"Retry-After": str(exc.retry_after), "X-Argus-DB": "waking"},
+    )
+
+
+@app.exception_handler(DatabaseUnreachable)
+async def _database_unreachable(_request: Request, exc: DatabaseUnreachable):
+    """The database is away and nothing has been asked to start it. No X-Argus-DB
+    here: it would make the browser retry for 12 minutes under "waking up"."""
+    return JSONResponse(
+        status_code=503,
+        content={"error": "ARGUS cannot reach its database right now. Prices, charts and news "
+                          "still work. Please try again in a few minutes.",
+                 "code": "db_unreachable", "retry_after": exc.retry_after},
+        headers={"Retry-After": str(exc.retry_after)},
     )
 
 
@@ -397,7 +419,7 @@ async def add_security_headers(request: Request, call_next):
     if _is_https(request):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-    is_page = path == "/" or path.startswith("/static/")
+    is_page = path in ("/", "/privacy") or path.startswith("/static/")
     response.headers["Content-Security-Policy"] = _PAGE_CSP if is_page else _API_CSP
     return response
 
@@ -816,7 +838,11 @@ def _unauthorized_detail(request: Request) -> dict:
     return {"error": "unauthorized"}
 
 
-async def require_auth(
+# These three read the session from the database, which can take seconds when it is
+# away. Not `async`, so that they wait in a thread of their own and not on the
+# event loop, where every other visitor would wait with them.
+
+def require_auth(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -859,7 +885,7 @@ async def require_auth(
     raise HTTPException(status_code=401, detail=_unauthorized_detail(request))
 
 
-async def require_owner(
+def require_owner(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -901,7 +927,7 @@ async def require_owner(
     raise HTTPException(status_code=401, detail=_unauthorized_detail(request))
 
 
-async def require_session(
+def require_session(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -1211,6 +1237,17 @@ def serve_frontend():
     if not html_file.exists():
         return HTMLResponse("<h1>Frontend not found — run build first.</h1>", status_code=404)
     return HTMLResponse(html_file.read_text(encoding="utf-8"))
+
+
+@app.get("/privacy", response_class=HTMLResponse, include_in_schema=False)
+def serve_privacy():
+    """What ARGUS keeps about people. Reads no database, so that the page is there
+    when the database is not."""
+    email = os.getenv("CONTACT_EMAIL", "").strip()
+    contact = (f'Write to <a href="mailto:{quote(email, safe="@")}">{html.escape(email)}</a>.' if email
+               else "Write to the person who gave you the address of this site.")
+    page = (_STATIC_DIR / "privacy.html").read_text(encoding="utf-8")
+    return HTMLResponse(page.replace("<!--CONTACT-->", contact))
 
 
 # /v2 — the landing-page frontend was removed (see git history for static/v2/).
@@ -2397,12 +2434,19 @@ def auth_google_callback(request: Request, background_tasks: BackgroundTasks,
 
 
 @app.delete("/api/account")
-def api_account_delete(response: Response, ctx: AuthCtx = Depends(require_session)):
+def api_account_delete(response: Response, background_tasks: BackgroundTasks,
+                       ctx: AuthCtx = Depends(require_session)):
     """Erase the signed-in customer's account and everything in it."""
     if not ctx.is_user:
         return JSONResponse(status_code=403, content={
             "error": "only an account made with Google can be deleted here"})
-    accounts.delete_account(ctx.user_id)
+    if accounts.delete_account(ctx.user_id):
+        # A restored backup brings the account back, so the owner needs a record of
+        # it outside the database: the number only, never who it was.
+        text = (f"A customer deleted their account: {ctx.user_id}. If you ever restore a backup older "
+                f"than {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC, delete it again.")
+        logger.warning(text)         # the lowest level that this project's log shows
+        background_tasks.add_task(notify_telegram, text)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return {"ok": True}
 
@@ -2555,6 +2599,8 @@ def _handle_telegram_reply(text: str) -> None:
             f"Approved {req['email']}.\nKey: {raw}\nExpires: {expires.isoformat()}\n"
             "Shown once, here — deliver it to them yourself."
         )
+    except DatabaseUnreachable:
+        notify_telegram("ARGUS cannot reach its database right now — reply again in a few minutes.")
     except DatabaseUnavailable:
         # The store call itself already asked Cloud SQL to start.
         notify_telegram("ARGUS's database is asleep and waking up — "
@@ -2665,8 +2711,8 @@ def api_admin_reopen(req_id: int):
 
 @app.delete("/api/admin/access-requests/{req_id}", dependencies=[Depends(require_owner)])
 def api_admin_delete_request(req_id: int):
-    """Remove a request for good. No key, account or session changes, and the
-    address can ask again."""
+    """Remove a request for good, and its email from the guest keys made for it.
+    Those keys, accounts and sessions keep working, and the address can ask again."""
     try:
         if not store.delete_access_request(req_id):
             return JSONResponse(status_code=404, content={"error": "no such request"})

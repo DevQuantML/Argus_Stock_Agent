@@ -1490,6 +1490,59 @@ def main():
         store._MAX_PENDING = real_pending
         store._exec("DELETE FROM access_requests")
 
+    section("deleting a request takes the email off the keys made for it")
+    api._rate_limit_store.clear()
+    removed = "someone (request removed)"
+    store.create_access_request("Named.Person@del.example", "named.person@del.example", "hello")
+    req_id = store.list_access_requests()[0]["id"]
+    raw_keys = [owner.post(f"/api/admin/requests/{req_id}/approve").json()["guest_key"] for _ in range(2)]
+    used_id, unused_id = (store.guest_key_for(raw)["id"] for raw in raw_keys)
+    other_id = store.create_guest_key("other.person@del.example")[0]
+    holder = TestClient(api.app)
+    holder.post("/api/session", json={"key": raw_keys[0]})
+    store.consume_guest_unit(used_id, "AAPL", "report")
+
+    def listed():
+        return {k["id"]: k for k in owner.get("/api/admin/guest-keys").json()["keys"]}
+
+    def holding(email):
+        """Every table with this address anywhere in it."""
+        tables = [r["name"] for r in store._rows("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return sorted(t for t in tables
+                      if any(email in str(tuple(row)).lower() for row in store._rows(f"SELECT * FROM {t}")))
+
+    before = listed()
+    check("until then both keys show it (control)",
+          ([before[i]["label"] for i in (used_id, unused_id)], holding("named.person@del.example")),
+          (["Named.Person@del.example"] * 2, ["access_requests", "guest_keys"]))
+
+    store._exec("CREATE TRIGGER refuse BEFORE DELETE ON access_requests "
+                "BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    try:
+        refused = owner.delete(f"/api/admin/access-requests/{req_id}").status_code
+    finally:
+        store._exec("DROP TRIGGER refuse")
+    check("a request that could not be deleted leaves its keys as they were",
+          (refused, there(req_id), listed()), (500, True, before))
+
+    check("the request is deleted", owner.delete(f"/api/admin/access-requests/{req_id}").status_code, 200)
+    after = listed()
+    check("the key list shows a neutral text instead", [after[i]["label"] for i in (used_id, unused_id)],
+          [removed] * 2)
+    check("...and the address is in no table any more", holding("named.person@del.example"), [])
+    check("nothing else about any key changed",
+          after, {i: {**k, "label": after[i]["label"] if i in (used_id, unused_id) else k["label"]}
+                  for i, k in before.items()})
+    check("another person's key keeps its name", after[other_id]["label"], "other.person@del.example")
+    check("the key in use still works, with its limits",
+          (holder.get("/api/portfolio").status_code, store.consume_guest_unit(used_id, "AAPL", "report"),
+           store.consume_guest_unit(used_id, "MSFT", "context")), (200, "used", "other_ticker"))
+    check("...and the unused one still unlocks",
+          TestClient(api.app).post("/api/session", json={"key": raw_keys[1]}).status_code, 200)
+    views = (ROOT / "static" / "js" / "views.js").read_text(encoding="utf-8")
+    check("the admin view reads the key list again after a delete",
+          "paintKeys(" in views.split("api.adminDeleteRequest(r.id)")[1].split("acts.appendChild(del)")[0], True)
+
     section("HR preview key — revoked, then reset")
     api._rate_limit_store.clear()
     api._auth_fail_store.clear()

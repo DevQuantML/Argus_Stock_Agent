@@ -3,11 +3,11 @@
 /* copy.js — the standing disclosures, defined once.
 
    These strings appear in several places each: the landing, the welcome
-   block, the guest banner, and under every piece of AI-generated research.
-   Written inline at each site they drift — one placement gets softened, another
-   gets edited for length, and the wording that a reader relies on stops being
-   the wording that was agreed. There is exactly one definition of each, and
-   every renderer imports it.
+   block, the guest banner, /privacy, and under every piece of AI-generated
+   research. Written inline at each site they drift — one placement gets
+   softened, another gets edited for length, and the wording that a reader
+   relies on stops being the wording that was agreed. There is exactly one
+   definition of each, and every renderer imports it.
 
    All are rendered with textContent, never innerHTML. */
 
@@ -29,25 +29,57 @@ export const PRIVACY_NOTE =
   + 'and may also reach the owner as a Telegram message. They are never sold, and '
   + 'no automated email is ever sent. To have your request removed, write to the owner.';
 
-/* What signing in means for a customer's data. Shown before they sign in and
-   again under PROFILE. If a new kind of data is stored, or sent anywhere new,
+/* True for everybody, signed in or not, so both lists below carry them. */
+const EVERYONE_PRIVACY = [
+  'If you use your own AI key, it is held in that browser tab, goes to this server '
+  + 'with each request to be passed to the provider, and is not saved.',
+  'The server\'s log keeps your internet address, the pages and tickers you open and '
+  + 'any question you type for research, as most websites do. It may also keep the '
+  + 'type of browser you use.',
+  'This server looks up tickers at Yahoo Finance, without your name or internet address.',
+];
+
+/* What signing in means for a customer's data. Shown before they sign in, under
+   PROFILE and on /privacy. If a new kind of data is stored, or sent anywhere new,
    it has to be added here. */
 export const ACCOUNT_PRIVACY = [
   'Google tells this site your name, email address and an account ID. It does not '
   + 'share your password, and this site cannot read anything in your Google account.',
+  'Signing in sets a cookie that keeps you signed in for up to 30 days. Signing out '
+  + 'deletes it.',
+  'If the owner has to approve you, your request is kept with your email, also while '
+  + 'it waits for an answer. To have it removed, write to the owner.',
   'Your holdings, watchlist, profile and saved research are kept in this server\'s '
   + 'database, separate from everyone else\'s. No screen shows them to anyone but '
   + 'you. Whoever runs the server could still read the database directly.',
   'The owner sees your name, email and when you last signed in, and may get your '
-  + 'email in a Telegram message when you first ask for access.',
-  'When you run AI research, the ticker, your question and your holdings and '
-  + 'watchlist are sent to the AI provider whose key you use. Your key is held in '
-  + 'this browser tab, goes to this server with each request to be passed to the '
-  + 'provider, and is not saved.',
+  + 'email in a Telegram message when you first ask for access. If you delete your '
+  + 'account, your account number goes into the server\'s log and may reach the owner '
+  + 'in a Telegram message, so that a restored backup does not bring you back.',
+  'When you run AI research, the ticker and your question go to the AI provider whose '
+  + 'key you use. If you hold the ticker, your shares, average cost, stop, trim level, '
+  + 'thesis and sector for it go too. If you only watch it, your note goes too. '
+  + 'POLITICIAN TRADES also sends the list of tickers you hold. Model Court sends only '
+  + 'the ticker and your question. Your name, email and profile are not sent.',
+  ...EVERYONE_PRIVACY,
   'DELETE MY ACCOUNT, under PROFILE, erases your account\'s data from the database '
-  + 'straight away. Copies in database backups expire later. It does not erase '
-  + 'Telegram messages already sent, or the server\'s request log, which can '
-  + 'contain a question you typed for research.',
+  + 'straight away. Copies in database backups are deleted within about 40 days. It '
+  + 'does not erase Telegram messages already sent, or the server\'s log.',
+];
+
+/* The same for somebody who does not sign in with Google. Shown on /privacy. */
+export const VISITOR_PRIVACY = [
+  'Unless you ask for access or unlock with a key, nothing about you is saved in this '
+  + 'server\'s database.',
+  'If you unlock with a key from the owner, the database keeps when you signed in, what '
+  + 'you used the key for and when, and the research you ran. Unlocking also sets a '
+  + 'sign-in cookie, for up to 30 days.',
+  'When you run AI research, the ticker and your question go to the AI provider. Model '
+  + 'Court can send them to two.',
+  ...EVERYONE_PRIVACY,
+  'Your browser keeps your settings on your own device, and, for each ticker, the last '
+  + '20 verdicts made with your own AI key. The verdicts stay there until you sign out, '
+  + 'press CLEAR SAVED RESEARCH under BRING YOUR OWN KEY, or clear your browser\'s data.',
 ];
 
 /* What the numbers on screen actually are. Surfaced on the landing, in the

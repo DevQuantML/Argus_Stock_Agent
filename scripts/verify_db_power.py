@@ -28,12 +28,24 @@ What this guards (every item is a way the sleep feature could take ARGUS down):
     database, so an open tab cannot keep it awake.
   - The first connection after a late start still seeds the schema.
 
+And DB_LAZY_START, for a database nobody here can start (Neon):
+  - Start-up makes no connection, and still refuses a malformed address.
+  - A database that cannot be reached is a plain 503 for whoever needs it, never
+    "signed out" and never a 500. Signed-out visitors do not notice.
+  - One failed attempt answers everybody for ten seconds.
+  - Nothing logged or answered names the database's address.
+
 Run:  python scripts/verify_db_power.py
 Exit: 0 all passed (or Postgres half skipped), 1 any failed
 """
+import asyncio
+import inspect
+import logging
 import os
 import socket
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -52,7 +64,10 @@ def section(title):
 
 
 # ── Environment: set BEFORE importing anything from the app ───────────────
-for _k in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY"):
+for _k in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
+           "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+           "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "PUBLIC_BASE_URL",
+           "ALLOW_BYOK_VISITORS", "DB_LAZY_START"):
     os.environ[_k] = ""            # present-but-empty: dotenv will not refill it
 os.environ["AGENT_SECRET"] = "verify-db-power-secret-0123456789abcdef"
 for _k in ("DB_AUTOSLEEP", "DB_AUTOSLEEP_INSTANCE", "DB_IDLE_MINUTES", "IDLE_CHECK_TOKEN"):
@@ -189,6 +204,93 @@ check("an Admin API failure returns False instead of raising", db_power.request_
 check("policy() reports None when the API is unreachable", db_power.policy(), None)
 
 # ═══════════════════════════════════════════════════════════════════════════
+section("DB_LAZY_START — when it counts, and the addresses it accepts")
+import psycopg2  # noqa: E402
+
+import store_postgres as sp  # noqa: E402  (importing it connects to nothing)
+
+os.environ["DB_AUTOSLEEP"], os.environ["DB_LAZY_START"] = "", "1"
+sp.DATABASE_URL = "postgresql://u:p@a.example/db"
+check("on with DB_LAZY_START=1 and an address", sp.lazy_start(), True)
+os.environ["DB_AUTOSLEEP"] = "1"
+check("off with DB_AUTOSLEEP on", sp.lazy_start(), False)
+os.environ["DB_AUTOSLEEP"] = ""
+for value in ("", "0", "true"):
+    os.environ["DB_LAZY_START"] = value
+    check(f"off with DB_LAZY_START={value!r}", sp.lazy_start(), False)
+os.environ["DB_LAZY_START"] = "1"
+sp.DATABASE_URL = ""
+check("off without an address", sp.lazy_start(), False)
+
+MALFORMED = {
+    "a scheme without its colon": "postgresql//argus:PLANTEDPASSWORD@a.example/planteddb",
+    "a password with a slash in it": "postgresql://argus:PLANTEDPASSWORD/x@a.example/planteddb",
+    "a password with an @ in it": "postgresql://argus:x@PLANTEDPASSWORD@a.example/planteddb",
+    "a database name with an @ in it": "postgresql://argus/PLANTEDPASSWORD@a.example/planteddb",
+    "no host": "postgresql://argus:PLANTEDPASSWORD@/planteddb",
+    "no host, as key=value": "dbname=planteddb user=argus password=PLANTEDPASSWORD",
+    "one of two hosts missing": "postgresql://argus:PLANTEDPASSWORD@a.example,/planteddb",
+    "nothing but a scheme": "postgresql://",
+    "a space in front": " postgresql://argus:PLANTEDPASSWORD@a.example/planteddb",
+    "a space at the end": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb ",
+    "a line break at the end": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb\n",
+    "a line break at the end, as key=value":
+        "host=a.example dbname=planteddb password=PLANTEDPASSWORD\n",
+    "a line break in the middle": "postgresql://argus:PLANTEDPASSWORD@a.example/planted\ndb",
+    "a space before the host": "postgresql://argus:PLANTEDPASSWORD@ a.example/planteddb",
+    "a tab in the password": "postgresql://argus:PLANTED\tPASSWORD@a.example/planteddb",
+    "an encoded line break in the password": "postgresql://argus:PLANTEDPASSWORD%0A@a.example/planteddb",
+    "a space inside a quoted host": "host='a .example' dbname=planteddb password=PLANTEDPASSWORD",
+    "a misspelt sslmode": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb?sslmode=requre",
+    "an empty sslmode": "postgresql://argus:PLANTEDPASSWORD@a.example/planteddb?sslmode=",
+    "a port that is too high": "postgresql://argus:PLANTEDPASSWORD@a.example:65536/planteddb",
+    "port 0": "postgresql://argus:PLANTEDPASSWORD@a.example:0/planteddb",
+}
+NEON = "ep-some-name-123456{}.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+WELL_FORMED = {
+    "Neon, direct": "postgresql://neondb_owner:npg_x@" + NEON.format(""),
+    "Neon, pooled": "postgresql://neondb_owner:npg_x@" + NEON.format("-pooler"),
+    "a Cloud SQL socket": "postgresql://u:p@/db?host=/cloudsql/proj:region:inst",
+    "IPv6": "postgresql://u:p@[2001:db8::1]:5432/db",
+    "an encoded password": "postgresql://u:p%40a%2Fb%20c%3A@a.example/db",
+    "the short scheme": "postgres://u:p@a.example:65535/db",
+    "key=value": "host=a.example port=5432 dbname=db user=u password=p",
+    "key=value with a quoted password": "host=a.example dbname=db user=u password='p @/ q'",
+    "key=value with only a numeric address": "hostaddr=192.0.2.1 dbname=db",
+    "options": "postgresql://u:p@a.example/db?options=-c%20statement_timeout%3D5s",
+    "two hosts": "postgresql://u:p@a.example,b.example:5432,5433/db",
+    "no port or password": "postgresql://u@a.example/db",
+    **{f"sslmode={m}": f"postgresql://u:p@a.example/db?sslmode={m}"
+       for m in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")},
+}
+
+
+def start_up(url):
+    """(what start-up says about `url`, connections it tried)."""
+    tried, real = [], psycopg2.connect
+    psycopg2.connect = lambda *a, **k: tried.append(1)
+    sp.DATABASE_URL = url
+    try:
+        sp.bootstrap()
+        return "starts", len(tried)
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}", len(tried)
+    finally:
+        psycopg2.connect = real
+
+
+for label, url in MALFORMED.items():
+    said, tried = start_up(url)
+    check(f"{label} stops the start-up, without a connection",
+          (said.split(":")[0], tried), ("RuntimeError", 0))
+    check("...and without repeating the address",
+          [w for w in ("PLANTED", "planted", "a.example") if w in said], [])
+for label, url in WELL_FORMED.items():
+    check(f"{label}: starts, without a connection", start_up(url), ("starts", 0))
+sp.DATABASE_URL = os.environ["DB_LAZY_START"] = ""
+os.environ["DB_AUTOSLEEP"] = "1"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Postgres half — needs a real database
 def _postgres_url():
     url = os.environ.get("DATABASE_URL")
@@ -207,9 +309,6 @@ if URL is None:
 else:
     os.environ["DATABASE_URL"] = URL
     os.environ["IDLE_CHECK_TOKEN"] = "idle-token-for-tests-only"
-    import psycopg2
-
-    import store_postgres as sp  # noqa: E402
 
     DEAD_URL = "postgresql://postgres@127.0.0.1:1/postgres"   # nothing listens on :1
 
@@ -421,6 +520,500 @@ else:
         raised = type(exc).__name__
     check("feature off: a dead database raises the ORIGINAL psycopg2 error, not DatabaseUnavailable",
           raised, "OperationalError")
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # DB_LAZY_START. DB_AUTOSLEEP is off from here on, except where it says so,
+    # but its instance name stays set: only the setting itself may switch it on.
+    import accounts  # noqa: E402
+
+    class Relay:
+        """A port that leads to the real database, until it is told to go away
+        (stop) or to accept callers and never answer them (silent)."""
+
+        def __init__(self):
+            self.port, self.silent, self._open = 0, False, []
+            self.start()
+
+        def url(self):
+            return psycopg2.extensions.make_dsn(URL, host="127.0.0.1", port=self.port)
+
+        def start(self):
+            self._listener = socket.socket()
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._listener.bind(("127.0.0.1", self.port))
+            self._listener.listen()
+            self.port = self._listener.getsockname()[1]
+            threading.Thread(target=self._accept, args=(self._listener,), daemon=True).start()
+
+        def _accept(self, listener):
+            real = psycopg2.extensions.parse_dsn(URL)
+            while True:
+                try:
+                    caller, _ = listener.accept()
+                except OSError:
+                    return
+                self._open.append(caller)
+                if self.silent:
+                    continue
+                server = socket.create_connection((real.get("host", "localhost"),
+                                                   int(real.get("port", 5432))))
+                self._open.append(server)
+                for a, b in ((caller, server), (server, caller)):
+                    threading.Thread(target=self._pass_on, args=(a, b), daemon=True).start()
+
+        @staticmethod
+        def _pass_on(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            Relay._end(a, b)
+
+        @staticmethod
+        def _end(*sockets):
+            for s in sockets:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def stop(self):
+            self._end(self._listener, *self._open)
+            self._listener.close()
+            self._open = []
+
+    def refusing_server(message):
+        """A port that turns every login down the way Postgres does; returns the port."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            while True:
+                caller, _ = listener.accept()
+                # First an offer to encrypt, which is declined, then the login itself.
+                while (hello := caller.recv(4096)) and hello[4:8] in (b"\x04\xd2\x16\x2f", b"\x04\xd2\x16\x30"):
+                    caller.sendall(b"N")
+                fields = b"SFATAL\0VFATAL\0C28P01\0M" + message.encode() + b"\0\0"
+                caller.sendall(b"E" + (len(fields) + 4).to_bytes(4, "big") + fields)
+                caller.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1]
+
+    class Clock:
+        """The time module, with a monotonic clock that is moved on, not waited for."""
+        ahead = 0.0
+
+        def monotonic(self):
+            return time.monotonic() + self.ahead
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    logged = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            logged.append(self.format(record))      # a traceback included
+
+    attempts, opened = [], []
+    real_pg_connect = psycopg2.connect
+
+    def counting(*a, **k):
+        attempts.append(1)
+        opened.append(real_pg_connect(*a, **k))
+        return opened[-1]
+
+    def got(fn):
+        """What fn returns, or the name of what it raises."""
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+
+    def answers():
+        """'ok' when the database can be read."""
+        out = got(sp.positions)
+        return out if isinstance(out, str) else "ok"
+
+    def begin(url, lazy="1"):
+        """As a process that has just been started with `url`."""
+        os.environ["DB_LAZY_START"] = lazy
+        fresh(url)
+        clock.ahead += 3600          # whatever an earlier check left behind has passed
+        attempts.clear()
+
+    sp.time = clock = Clock()
+    psycopg2.connect = counting
+    root_log, capture = logging.getLogger(), Capture()
+    root_log.addHandler(capture)
+    root_level = root_log.level
+    root_log.setLevel(logging.DEBUG)
+    fake = FakeAdmin(policy="NEVER")
+    db_power._admin = fake
+    reset_wake_cooldown()
+    PLANTED = "postgresql://argus:PLANTEDPASSWORD@127.0.0.1:1/planteddb"
+
+    section("DB_LAZY_START — start-up")
+    begin(DEAD_URL)
+    check("start-up succeeds without a database", got(sp.bootstrap), None)
+    check("...because it makes no connection", len(attempts), 0)
+    with real_pg_connect(URL) as c, c.cursor() as cur:
+        cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    begin(URL)
+    sp.bootstrap()
+    check("...also when the database is there", len(attempts), 0)
+    check("the first call that needs it connects, creates the tables and seeds",
+          (len(sp.positions()) > 0, len(attempts)), (True, 1))
+    check("...once", (answers(), len(attempts)), ("ok", 1))
+    check("...with the seed marker", len(sp._rows("SELECT 1 FROM meta WHERE key='seeded'")), 1)
+
+    section("DB_LAZY_START — the database is not there at first use")
+    begin(PLANTED)
+    logged.clear()
+    check("a call that needs it raises DatabaseUnreachable", answers(), "DatabaseUnreachable")
+    check("...which code that lets a sleeping database through lets through too",
+          issubclass(getattr(db_power, "DatabaseUnreachable", Exception),
+                     db_power.DatabaseUnavailable), True)
+    tried = len(attempts)
+    check("...after trying twice, as before", tried, 2)
+    clock.ahead += 9.0
+    began = time.monotonic()
+    check("for ten seconds others get the same answer", answers(), "DatabaseUnreachable")
+    check("...without another attempt", len(attempts), tried)
+    check("...at once", time.monotonic() - began < 0.2, True)
+    with sp._lock:                      # as if somebody else were still trying
+        waiting = threading.Thread(target=answers, daemon=True)
+        waiting.start()
+        waiting.join(1)
+        check("...without queueing for the connection", waiting.is_alive(), False)
+    clock.ahead += 1.5
+    check("after ten seconds it is tried again", (answers(), len(attempts)),
+          ("DatabaseUnreachable", tried + 2))
+
+    begin(PLANTED)
+    results = []
+    crowd = [threading.Thread(target=lambda: results.append(answers())) for _ in range(8)]
+    for t in crowd:
+        t.start()
+    for t in crowd:
+        t.join(10)
+    check("callers who were already waiting share the one failure",
+          (results, len(attempts)), (["DatabaseUnreachable"] * 8, 2))
+    check("nothing logged names the address",
+          [w for w in ("PLANTEDPASSWORD", "planteddb", "127.0.0.1") if w in "\n".join(logged)], [])
+    check("...but the log does say the database cannot be reached",
+          any("database" in m and "reached" in m for m in logged), True)
+    check("Cloud SQL was never asked to start anything", fake.calls, [])
+
+    REFUSED = "the database refused the user name or password"
+    check("...and names no cause it does not know", any(REFUSED in m for m in logged), False)
+    WRONG_LOGIN = ("postgresql://argus:PLANTEDPASSWORD@127.0.0.1:%d/planteddb"
+                   % refusing_server('password authentication failed for user "argus"'))
+    begin(WRONG_LOGIN)
+    logged.clear()
+    check("a refused login is unreachable too", answers(), "DatabaseUnreachable")
+    check("...and the log says that it was refused, once",
+          [REFUSED in m for m in logged if "database" in m], [True])
+    check("...in none of the driver's words",
+          [w for w in ("authentication", "argus:", '"argus"', "PLANTED", "planted", "127.0.0.1", "FATAL")
+           if w in "\n".join(logged)], [])
+
+    section("a database that answers but cannot be used")
+    for label, option, error, words in (
+            ("read-only", "default_transaction_read_only=on", "ReadOnlySqlTransaction", "cannot execute"),
+            ("a login that may not create tables", "role=pg_monitor", "InsufficientPrivilege", "permission")):
+        unusable = psycopg2.extensions.make_dsn(URL, options=f"-c {option}")
+        with real_pg_connect(URL) as c, c.cursor() as cur:
+            cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
+                        "GRANT USAGE ON SCHEMA public TO PUBLIC;")       # as in a new database
+        begin(unusable)
+        logged.clear()
+        opened.clear()
+        check(f"{label}, DB_LAZY_START=1: unreachable", answers(), "DatabaseUnreachable")
+        check("...remembered like the rest", (answers(), len(attempts)), ("DatabaseUnreachable", 1))
+        check("...with the connection closed", [bool(c.closed) for c in opened], [True])
+        check("...and one log line of its own, naming the kind of error",
+              [error in m and "reached" not in m for m in logged if "database" in m], [True])
+        check("...in none of the driver's words", any(words in m for m in logged), False)
+        begin(unusable, lazy="")
+        check(f"{label}, setting off: start-up raises the driver's own error", got(sp.bootstrap), error)
+
+    section("DB_LAZY_START — the database goes away after having worked")
+    relay = Relay()
+    begin(relay.url())
+    check("it works", answers(), "ok")
+    relay.stop()
+    check("the connection it left behind raises DatabaseUnreachable", answers(), "DatabaseUnreachable")
+    check("...and so does the next call", answers(), "DatabaseUnreachable")
+    clock.ahead += 60
+    check("...and one after a quiet spell", answers(), "DatabaseUnreachable")
+    relay.start()
+    clock.ahead += 11
+    check("once it is back, so is ARGUS", answers(), "ok")
+
+    pid = sp._conn.get_backend_pid()
+    with real_pg_connect(URL) as c, c.cursor() as cur:
+        cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
+    check("one lost connection to a live database fails one call", answers(), "DatabaseUnreachable")
+    check("...and the next reconnects without waiting ten seconds", answers(), "ok")
+    pid = sp._conn.get_backend_pid()
+    with real_pg_connect(URL) as c, c.cursor() as cur:
+        cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
+    clock.ahead += 60                   # Neon closes an idle connection like this
+    check("one lost while idle fails nobody", answers(), "ok")
+
+    section("DB_LAZY_START — what people see while the database is away")
+    import tools.perplexity_research as pr  # noqa: E402
+
+    # No network and no AI: prices, news and the provider are stand-ins.
+    price = lambda t: {"ticker": t, "name": t, "price": 10.0, "currency": "USD"}  # noqa: E731
+    for module in (api, pr):
+        module.get_price_and_fundamentals = price
+        module.get_brent_signal = lambda: {"price": 70.0}
+    api.get_brent_price = lambda: 70.0
+    pr.get_quant_metrics = lambda t: {"ticker": t, "metric_status": {}}
+    api.run_demo = lambda t: {"ticker": t}
+    api.get_price_history = lambda t, p: {"ticker": t}
+    api.get_news = api.get_next_earnings = lambda t: {"ticker": t}
+    asked = []
+    pr._call = lambda prompt, *a, **k: asked.append(prompt) or "stand-in reply"
+    api._check_rate_limit = lambda *a, **k: True
+
+    begin(relay.url())
+    _, person = accounts.admit("sub-harness", "customer@example.com", "Customer", open_to_all=True)
+    token, _ = accounts.create_session(person)
+    people = {who: TestClient(api.app, raise_server_exceptions=False)
+              for who in ("owner", "customer", "visitor")}
+    people["owner"].post("/api/session", json={"key": os.environ["AGENT_SECRET"]})
+    people["customer"].cookies.set(api.SESSION_COOKIE, token)
+    def reply(r):
+        """The JSON, or nothing for a bare "Internal Server Error"."""
+        return r.json() if "json" in r.headers.get("content-type", "") else {}
+
+    tiers = lambda: [reply(people[w].get("/api/session")).get("tier")  # noqa: E731
+                     for w in ("owner", "customer")]
+    check("the owner and a customer are signed in", tiers(), ["owner", "user"])
+
+    relay.stop()
+    SORRY = {"error": "ARGUS cannot reach its database right now. Prices, charts and news still "
+                      "work. Please try again in a few minutes.",
+             "code": "db_unreachable", "retry_after": 60}
+
+    def told(r):
+        return (r.status_code, reply(r), r.headers.get("Retry-After"),
+                r.headers.get("X-Argus-DB"), r.headers.get("set-cookie"))
+
+    for who in ("owner", "customer"):
+        for method, path in (("GET", "/api/positions"), ("GET", "/api/session"),
+                             ("DELETE", "/api/session")):
+            check(f"{who}: {method} {path} says what is wrong, and leaves the sign-in alone",
+                  told(people[who].request(method, path)), (503, SORRY, "60", None, None))
+    check("the security headers are on that answer too",
+          people["owner"].get("/api/positions").headers.get("X-Content-Type-Options"), "nosniff")
+
+    check("a signed-out visitor's pages work",
+          [people["visitor"].get(p).status_code
+           for p in ("/", "/privacy", "/health", "/api/session", "/api/meta", "/api/brent",
+                     "/api/demo/AAPL", "/api/history/AAPL", "/api/news/AAPL",
+                     "/api/earnings/AAPL")], [200] * 10)
+    check("...and they read as signed out",
+          people["visitor"].get("/api/session").json()["authenticated"], False)
+
+    # Every route the app has, so one added later is covered without an edit here.
+    os.environ["PERPLEXITY_API_KEY"] = "pplx-" + "s" * 40
+    headers = {"X-Provider": "groq", "X-Provider-Key": "gsk_" + "c" * 40,
+               "X-Perplexity-Key": "pplx-" + "c" * 40, "X-Gemini-Key": "AIza" + "c" * 35}
+    body = {"ticker": "NEWT", "shares": 1, "email": "x@example.com", "provider": "none",
+            "report": "r", "key": "gk_guess"}
+    routes = sorted((m, r.path) for r in api.app.routes for m in (getattr(r, "methods", None) or ())
+                    if m in ("GET", "POST", "DELETE") and r.path.startswith("/api/"))
+    check("the sweep found the app's routes", len(routes) > 40, True)
+    replies = {}
+
+    def sweep(who, client):
+        for method, path in routes:
+            url = path.replace("{ticker}", "AAPL").replace("{user_id}", person)
+            url = url.replace("{req_id}", "1").replace("{key_id}", "1")
+            before = len(asked)
+            r = client.request(method, url, headers=headers, json=body if method == "POST" else None)
+            replies[who, method, path] = (r.status_code, reply(r).get("code"), len(asked) - before)
+
+    for who, client in people.items():
+        sweep(who, client)
+    # Again as if the database went away right after the sign-in was checked, so
+    # that what the routes themselves do about it is seen too.
+    real_auth_ctx = api._auth_ctx
+    for who, ctx, client in (
+            ("owner, checked", api.AuthCtx("owner"), people["owner"]),
+            ("guest, checked", api.AuthCtx("guest", 1), people["owner"]),
+            ("preview key, checked", api.AuthCtx("guest", 1, role="hr"), people["owner"]),
+            ("customer, checked", api.AuthCtx("user", user_id=person), people["customer"])):
+        api._auth_ctx = lambda request, key, ctx=ctx: ctx
+        sweep(who, client)
+    api._auth_ctx = real_auth_ctx
+    down = lambda who: {(m, p) for (w, m, p), a in replies.items()  # noqa: E731
+                        if w == who and a[:2] == (503, "db_unreachable")}
+    broken = {k: a for k, a in replies.items()
+              if a[0] >= 500 and a[:2] != (503, "db_unreachable")}
+    check("nobody gets any other server error", broken, {})
+    check("nobody signed in is refused as a stranger",
+          {k: a for k, a in replies.items() if k[0] != "visitor" and a[0] == 401}, {})
+    public = {(m, p) for m, p in routes if p.split("/")[2] in
+              ("meta", "brent", "demo", "history", "news", "earnings")}
+    # The owner has no business on the own-key routes, so those refuse without looking.
+    own_key = {k for k in routes if "/byok/" in k[1]}
+    for who, works in (("owner", public | own_key), ("customer", public)):
+        check(f"{who}: only the public market pages work", set(routes) - down(who), works)
+    check("a visitor misses only what is about signing in",
+          down("visitor"), {("POST", "/api/access-request"), ("POST", "/api/session")})
+    check("a route that needs the book says so before any AI is asked",
+          {k: a[2] for k, a in replies.items() if a[1] == "db_unreachable" and a[2]}, {})
+    check("a finished comparison is still delivered when it cannot be saved",
+          [replies[f"{who}, checked", "POST", "/api/model-court/{ticker}"][0]
+           for who in ("owner", "guest", "customer")], [200] * 3)
+    os.environ["PERPLEXITY_API_KEY"] = ""
+
+    messages = []
+    real_notify, api.notify_telegram = api.notify_telegram, messages.append
+    api._handle_telegram_reply("yes customer@example.com")
+    api.notify_telegram = real_notify
+    check("approving by Telegram says so too, and does not promise it is waking up",
+          (len(messages), "cannot reach its database" in "".join(messages), "waking" in "".join(messages)),
+          (1, True, False))
+
+    relay.start()
+    clock.ahead += 11
+    check("when the database is back, both are still signed in", tiers(), ["owner", "user"])
+    check("Cloud SQL was never asked to start anything", fake.calls, [])
+
+    begin(psycopg2.extensions.make_dsn(URL, options="-c default_transaction_read_only=on"))
+    check("a read-only database gets the same answer", told(people["owner"].get("/api/positions")),
+          (503, SORRY, "60", None, None))
+
+    section("a connection lost while the owner's research runs")
+    ticker, sample = next(iter(sp.MY_PORTFOLIO.items()))
+    os.environ["PERPLEXITY_API_KEY"] = "pplx-" + "s" * 40
+    real_metrics = pr.get_quant_metrics
+
+    def cut(t):
+        with real_pg_connect(URL) as c, c.cursor() as cur:
+            cur.execute("SELECT pg_terminate_backend(%s)", (sp._conn.get_backend_pid(),))
+        return real_metrics(t)
+
+    for lazy, label in (("1", "DB_LAZY_START=1"), ("", "setting off")):
+        begin(URL, lazy=lazy)
+        sp.upsert_position(ticker, {"shares": 777})
+        shown = []
+        for metrics in (real_metrics, cut):
+            pr.get_quant_metrics = metrics
+            pr._local_cache.clear()
+            r = people["visitor"].get(f"/api/research/{ticker}",
+                                      headers={"X-Agent-Key": os.environ["AGENT_SECRET"]})
+            shown.append((r.status_code, reply(r).get("report"),
+                          ((reply(r).get("stock") or {}).get("my_position") or {}).get("shares")))
+        check(f"{label}: normally the result shows the holding", shown[0], (200, "stand-in reply", 777))
+        check("...and when it could not be read, none, not the sample from config.py",
+              shown[1], (200, "stand-in reply", None))
+    check("(the sample does hold another number)", sample.get("shares") not in (None, 777), True)
+    pr.get_quant_metrics = real_metrics
+    os.environ["PERPLEXITY_API_KEY"] = ""
+
+    section("DB_LAZY_START — a database that accepts and never answers")
+    relay.stop()
+    relay.silent = True
+    relay.start()
+    begin(relay.url())
+    real_limit = sp._LIMITS["connect_timeout"]
+    sp._LIMITS["connect_timeout"] = 2           # the shortest libpq has
+
+    async def visitor_meanwhile():
+        import httpx
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                app=api.app, raise_app_exceptions=False),
+                                     base_url="http://testserver") as browser:
+            start = time.monotonic()
+            # One route behind each of require_session, require_owner and require_auth.
+            stuck = [asyncio.create_task(browser.get(
+                path, headers={"Cookie": f"{api.SESSION_COOKIE}={token}"}))
+                for path in ("/api/positions", "/api/admin/requests", "/api/research/AAPL/report")]
+            await asyncio.sleep(0.2)
+            page = await browser.get("/health")
+            took = time.monotonic() - start
+            return page.status_code, took < 1.5, [(await s).status_code for s in stuck]
+
+    check("a visitor is served while signed-in people wait for it",
+          asyncio.run(visitor_meanwhile()), (200, True, [503] * 3))
+    check("no sign-in check waits on the event loop",
+          [f.__name__ for f in (api.require_auth, api.require_owner, api.require_session)
+           if inspect.iscoroutinefunction(f)], [])
+    sp._LIMITS["connect_timeout"] = real_limit
+    relay.stop()
+
+    section("without DB_LAZY_START, and with DB_AUTOSLEEP, nothing changes")
+    begin(DEAD_URL, lazy="")
+    check("setting off: start-up raises the driver's own error", got(sp.bootstrap), "OperationalError")
+    check("...so do calls", [answers(), answers()], ["OperationalError"] * 2)
+    check("...and each one tries for itself", len(attempts), 6)
+    begin(URL, lazy="")
+    sp.positions()
+    with real_pg_connect(URL) as c, c.cursor() as cur:
+        cur.execute("SELECT pg_terminate_backend(%s)", (sp._conn.get_backend_pid(),))
+    check("setting off: a lost connection raises the driver's own error too",
+          answers() in ("AdminShutdown", "OperationalError"), True)
+
+    os.environ["DB_AUTOSLEEP"] = "1"
+    begin(DEAD_URL)
+    reset_wake_cooldown()
+    fake.calls.clear()
+    check("DB_AUTOSLEEP on: start-up still finds out that the database is asleep",
+          (got(sp.bootstrap), len(attempts)), ("DatabaseUnavailable", 1))
+    r = people["owner"].get("/api/positions")
+    check("...a request is still told that it is waking",
+          (r.status_code, reply(r).get("code"), r.headers.get("X-Argus-DB")), (503, "db_waking", "waking"))
+    check("...and Cloud SQL is still asked to start", len(fake.patches()), 1)
+    os.environ.pop("DB_AUTOSLEEP")
+    os.environ["DB_LAZY_START"] = ""
+
+    psycopg2.connect = real_pg_connect
+    root_log.removeHandler(capture)
+    root_log.setLevel(root_level)
+
+    section("the server process itself")
+    starts = {
+        ("no database, DB_LAZY_START=1", 0): {"DATABASE_URL": PLANTED, "DB_LAZY_START": "1"},
+        ("no database, setting off", 1): {"DATABASE_URL": DEAD_URL},
+        ("a password with a slash in it, setting off", 1):
+            {"DATABASE_URL": MALFORMED["a password with a slash in it"]},
+        ("a refused login, setting off", 1): {"DATABASE_URL": WRONG_LOGIN},
+        ("no database, DB_AUTOSLEEP and DB_LAZY_START", 0):
+            {"DATABASE_URL": DEAD_URL, "DB_LAZY_START": "1", "DB_AUTOSLEEP": "1"},
+        **{(f"{label}, DB_LAZY_START=1", 1): {"DATABASE_URL": MALFORMED[label], "DB_LAZY_START": "1"}
+           for label in ("a scheme without its colon", "a password with a slash in it",
+                         "a password with an @ in it")},
+    }
+    # The real command where the start-up has to fail; where it succeeds that would
+    # go on serving, so there it is the import, which is what connects.
+    serve = ["-m", "uvicorn", "api:app", "--port", "0", "--workers", "1", "--no-proxy-headers"]
+    running = {k: subprocess.Popen([sys.executable, *(serve if k[1] else ["-c", "import api"])],
+                                   cwd=ROOT, text=True, env={**os.environ, **env},
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+               for k, env in starts.items()}
+    for (label, want), process in running.items():
+        try:
+            said = process.communicate(timeout=60)[0]
+        except subprocess.TimeoutExpired:
+            process.kill()
+            said = process.communicate()[0]
+        check(f"{label}: {'refuses to start' if want else 'starts'}", process.returncode, want)
+        check("...says so" if want else "...without complaint", "server cannot start" in said, bool(want))
+        check("...prints no part of the address, none of the driver's words and no traceback",
+              [w for w in ("PLANTED", "planteddb", "127.0.0.1", "a.example", "invalid integer",
+                           "Connection refused", "authentication", "Traceback") if w in said], [])
+        if "setting off" in label:
+            check("...names the kind of error", "OperationalError" in said, True)
+            check("...and the cause only where it is a refused login",
+                  REFUSED in said, "refused login" in label)
 
 # ═══════════════════════════════════════════════════════════════════════════
 print()

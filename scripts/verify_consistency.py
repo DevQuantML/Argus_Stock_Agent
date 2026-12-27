@@ -47,6 +47,8 @@ def main():
     import store
     from tools import stock_data
 
+    check("a store that was never set up reads as empty, not as config's samples",
+          stock_data._live_book(), ({}, {}))
     store.bootstrap()
 
     # ── 1. The live book, not the seed ────────────────────────────────────
@@ -72,6 +74,16 @@ def main():
           book[kept]["avg_cost"], 999.99)
     check("...and the seed still holds the original, unchanged",
           config.MY_PORTFOLIO[kept]["avg_cost"] != 999.99, True)
+
+    # A store that is there but cannot be read: nothing, never the samples.
+    store._conn.close()
+    check("a store that cannot be read shows no holdings", stock_data._live_book(), ({}, {}))
+    store._conn = None
+    check("...and its own again once it can", stock_data._live_book()[0][kept]["avg_cost"], 999.99)
+    sys.modules["store"] = None                 # makes `import store` fail
+    check("config stands in only where there is no store at all",
+          stock_data._live_book(), (config.MY_PORTFOLIO, config.WATCHLIST))
+    sys.modules["store"] = store
 
     # ── 2. One rounding, not two ──────────────────────────────────────────
     # The exact case from the screenshot: MSFT, 5 @ 300, trading at 492.43.

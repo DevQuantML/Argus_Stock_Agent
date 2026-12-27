@@ -21,7 +21,7 @@ watchlist, profile and saved research. Your owner key keeps working as before.
    production**. ARGUS only asks for name and email, so Google does not need to
    review it. People see your site's address on Google's page, not the app name:
    showing the name needs a brand check, with a domain you own, a home page and a
-   privacy page.
+   privacy page. Yours is `https://YOUR-SITE/privacy`.
 4. **Clients** → **Create client** → **Web application**. Under **Authorised
    redirect URIs** add exactly this, with your own site address:
 
@@ -47,6 +47,7 @@ is sent to this one to sign in.
 | `PUBLIC_BASE_URL` | `https://YOUR-SITE`, with nothing after the name |
 | `TRUST_PROXY` | `1` on Cloud Run. Without it all visitors share one limit, so one stranger's wrong keys can lock everybody out for 15 minutes |
 | `ACCOUNTS_OPEN` | leave blank: you approve each person. `1` lets anyone in |
+| `CONTACT_EMAIL` | the email address your privacy page shows. Everybody can read it. Leave it blank to show none |
 
 On Cloud Run: open the service → **Edit & deploy new revision** → **Variables &
 secrets**. Add the client secret as a *secret*, the rest as plain variables. The
@@ -69,8 +70,10 @@ out everywhere at once and keeps their data; **RESTORE** lets them back in. You
 see their name, email and last sign-in, never their holdings.
 
 To delete a request, whatever its status, press **DELETE** beside it in
-**ACCESS://REQUESTS**. It changes no account, session or guest key, and the same
-address can ask again. To keep someone out, use DENY or SUSPEND instead.
+**ACCESS://REQUESTS**. Accounts, sessions and guest keys keep working, and the same
+address can ask again. A guest key made for that request no longer shows the email:
+the key list says *someone (request removed)*. To keep someone out, use DENY or
+SUSPEND instead.
 
 Limits: 1,000 accounts, and for each one 50 holdings, 50 watchlist tickers and
 the last 100 research runs.
@@ -84,11 +87,34 @@ so for up to 30 days, unless you SUSPEND them.
 - Every sign-in needs the database, so with `DB_AUTOSLEEP=1` a customer can wait
   ten minutes for their first page. Move to Neon first, which wakes in under a
   second: [`DATABASE.md`](DATABASE.md).
-- Arrange database backups (Neon's free plan keeps only six hours), and decide how
-  long they are kept. DELETE MY ACCOUNT erases the live copy at once; backups lose
-  it when they expire.
-- Publish terms and a privacy page. The in-app wording is in
-  `static/js/copy.js`; if you store or send anything new, update it there.
+- Arrange database backups (Neon's free plan keeps only six hours). DELETE MY
+  ACCOUNT erases the live copy at once; backups lose it when they expire. The
+  privacy page promises that this takes about 40 days, so do not keep a backup
+  longer than that, or change the sentence in `static/js/copy.js`.
+- Keep the notes about deleted accounts. Each deletion puts one line in the server
+  log, and sends it to you on Telegram if that is set up: the account number and
+  the time, not who it was. Without Telegram that line is the only record, and
+  Cloud Run keeps its log for 30 days unless you change that. So set up Telegram
+  (`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, explained in `.env.example`), or
+  copy each line somewhere safe within the 30 days.
+
+  You need the notes because a backup from before the deletion brings the account
+  back. After restoring one, delete the account again: put the number in all three
+  places below and run this in the restored database (at Neon: **SQL Editor**).
+  Step 6 of [Restoring](BACKUPS.md#restoring) says what else to repeat.
+
+  ```sql
+  UPDATE guest_keys SET label = 'someone (request removed)' WHERE lower(label) IN
+    (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+  DELETE FROM access_requests WHERE email_norm IN
+    (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+  DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';
+  ```
+- Read your privacy page, `https://YOUR-SITE/privacy`, and check that it is true
+  for your site. Its wording is in `static/js/copy.js`, which the sign-in screen
+  and PROFILE use too; if you store or send anything new, update it there. Set
+  `CONTACT_EMAIL`, so that people can reach you.
+- Publish terms of use. ARGUS has none.
 
 ## Check it
 

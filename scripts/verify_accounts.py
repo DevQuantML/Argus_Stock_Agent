@@ -18,6 +18,7 @@ Run:  python scripts/verify_accounts.py
 Exit: 0 all passed, 1 any failed
 """
 import base64
+import calendar
 import json
 import os
 import re
@@ -34,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 # load_dotenv() refills a missing name from .env but leaves a present one alone.
 for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
               "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALLOW_BYOK_VISITORS",
-              "ACCOUNTS_OPEN", "DB_AUTOSLEEP"):
+              "ACCOUNTS_OPEN", "CONTACT_EMAIL", "DB_AUTOSLEEP", "DB_LAZY_START"):
     os.environ[_name] = ""
 os.environ["ARGUS_DB"] = str(Path(tempfile.mkdtemp(prefix="argus-accounts-")) / "a.db")
 os.environ["TRUST_PROXY"] = "0"
@@ -73,10 +74,12 @@ def main():
     google(api, accounts, store)
     separation(api, accounts, store)
     account_routes(api, accounts, store)
+    deletions(api, accounts, store)
     queues(api, store)
     unstorable(api, store)
     limits(api, store)
     pages(api, accounts, store)
+    privacy(api, accounts, store)
 
 
 def approve(store, email):
@@ -206,7 +209,15 @@ def storage(accounts, store):
                         accounts.SCHEMA, re.S)
     check("the deletion check covers every customer table", len(tables) >= 5)
     token, _ = accounts.create_session(ann)
+    # Ann had a guest key before she had an account.
+    asked = next(r["email"] for r in store.list_access_requests() if r["email_norm"] == "ann@example.com")
+    # There is no request under her new address: a key can outlive its request.
+    keys = [store.create_guest_key(label)[0]
+            for label in (asked, "ANN@Example.com", "Ann@New.Example", "bob@example.com")]
     accounts.delete_account(ann)
+    labels = {k["id"]: k["label"] for k in store.list_guest_keys()}
+    check("deleting an account takes the email off a guest key that person had",
+          [labels[i] for i in keys], ["someone (request removed)"] * 3 + ["bob@example.com"])
     left = {}
     with store.txn() as run:
         for table in tables:
@@ -601,6 +612,76 @@ def account_routes(api, accounts, store):
     check("...without touching anyone else", bob.get("/api/positions").json(), bobs)
 
 
+def deletions(api, accounts, store):
+    """A restored backup brings a deleted customer back, so the owner has to know whom to remove."""
+    import urllib.error
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("7b. a deletion is recorded")
+    logs, telegrams, telegram_works = [], [], True
+
+    class Capture(api.logging.Handler):
+        def emit(self, record):
+            logs.append(record.getMessage())
+
+    def telegram(request, timeout=None):
+        telegrams.append((urlsplit(request.full_url).hostname, json.loads(request.data)["text"]))
+        if not telegram_works:
+            raise urllib.error.URLError("harness: Telegram is down")
+
+    def join(who):
+        """Signed in, with Telegram listening from here on: (browser, account number)."""
+        google_login.urllib.request.urlopen = fake = FakeGoogle()
+        approve(store, f"{who}@example.com")
+        browser = TestClient(api.app)
+        sign_in(browser, fake, f"g-{who}", f"{who}@example.com", f"{who.title()} Surname")
+        number = next(a["id"] for a in accounts.list_accounts() if a["email"] == f"{who}@example.com")
+        google_login.urllib.request.urlopen = telegram       # one urllib for both
+        logs.clear()
+        telegrams.clear()
+        return browser, number
+
+    handler = Capture()
+    api.logger.addHandler(handler)
+    os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"] = "harness-token", "1"
+    try:
+        erin, number = join("erin")
+        check("deleting an account answers as before", erin.delete("/api/account").json(), {"ok": True})
+        check("the owner gets exactly one Telegram message", [h for h, _ in telegrams], ["api.telegram.org"])
+        text = telegrams[0][1] if telegrams else ""
+        when = re.fullmatch(rf"A customer deleted their account: {number}\. If you ever restore a backup "
+                            r"older than (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC, delete it again\.", text)
+        check("...with the account number and when", bool(when), True)
+        check("...which is now, in UTC",
+              bool(when) and abs(time.time() - calendar.timegm(
+                  time.strptime(when[1], "%Y-%m-%d %H:%M:%S"))) < 60, True)
+        check("...and one line in the log", [m for m in logs if number in m], [text])
+        check("neither names the person",
+              [w for w in ("erin", "surname", "@") if w in (text + " ".join(logs)).lower()], [])
+
+        # Two tabs: the second passes the sign-in check just before the first deletes.
+        finn, number = join("finn")
+        real_user = accounts.session_user
+        accounts.session_user = lambda token: {"id": number, "email": "finn@example.com", "name": "Finn"}
+        accounts.delete_account(number)
+        check("deleting an account that is already gone answers the same",
+              finn.delete("/api/account").json(), {"ok": True})
+        accounts.session_user = real_user
+        check("...and records nothing", (telegrams, [m for m in logs if number in m]), ([], []))
+
+        gail, number = join("gail")
+        telegram_works = False
+        r = gail.delete("/api/account")
+        check("a Telegram that fails was asked", len(telegrams), 1)
+        check("...and changes nothing for the customer",
+              (r.status_code, r.json(), gail.get("/api/session").json()["authenticated"]),
+              (200, {"ok": True}, False))
+        check("...or for the log", len([m for m in logs if number in m]), 1)
+    finally:
+        os.environ["TELEGRAM_BOT_TOKEN"] = os.environ["TELEGRAM_CHAT_ID"] = ""
+        api.logger.removeHandler(handler)
+
+
 def queues(api, store):
     from fastapi.testclient import TestClient
     from tools import google_login
@@ -824,6 +905,139 @@ def pages(api, accounts, store):
     made = browser.post("/api/session", json={"key": "harness-only-secret"},
                         headers={"X-Argus-Page": quinn}).json()
     check("unlocking says whose page it is now", made.get("page"), page())
+
+
+def privacy(api, accounts, store):
+    """/privacy is read by people with no account, and by whoever checks this site for Google."""
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    import tools.perplexity_research as research
+    section("12. the privacy page")
+    google_login.urllib.request.urlopen = fake = FakeGoogle()
+    approve(store, "ruth@example.com")
+    visitor, ruth = TestClient(api.app), TestClient(api.app)
+    sign_in(ruth, fake, "g-ruth", "ruth@example.com", "Ruth")
+
+    def gone(*args, **kwargs):
+        raise api.DatabaseUnavailable()
+
+    check("a signed-out visitor can read it", visitor.get("/privacy").status_code, 200)
+    real = store.txn, store._connect
+    store.txn = store._connect = gone
+    try:
+        check("the database really is away", ruth.get("/api/positions").status_code, 503)
+        check("...and everybody can still read it",
+              [who.get("/privacy").status_code for who in (visitor, ruth)], [200, 200])
+    finally:
+        store.txn, store._connect = real
+
+    static = ROOT / "static"
+    files = {p.relative_to(static).as_posix(): p.read_text(encoding="utf-8")
+             for p in static.rglob("*") if p.suffix in (".html", ".js")}
+    copy, views = files["js/copy.js"], files["js/views.js"]
+    script = files.get("js/privacy.js", "")
+    for name in ("ACCOUNT_PRIVACY", "PRIVACY_NOTE", "VISITOR_PRIVACY", "DISCLAIMER"):
+        check(f"{name} is defined once",
+              [f for f, text in files.items() for _ in re.findall(rf"\bconst {name}\b", text)],
+              ["js/copy.js"])
+        check(f"...and {name} is on the page", len(re.findall(rf"\b{name}\b", script)), 2)   # imported, used
+    check("the page writes text, never markup", "innerHTML" in script or "insertAdjacent" in script, False)
+    wording = re.findall(r"""'((?:[^'\\]|\\.){30,})'""", copy)
+    check("no sentence of copy.js is written a second time",
+          (len(wording) > 20, [(f, w) for f, text in files.items() if f != "js/copy.js"
+                               for w in wording if w.strip() in text]), (True, []))
+
+    def words(name):
+        """What a constant in copy.js says, as one text, the lines it shares included."""
+        found = re.search(rf"\bconst {name} =(.*?);\n", copy, re.S)
+        parts = re.findall(r"""'((?:[^'\\]|\\.)*)'|\.\.\.([A-Z_]+)""", found[1]) if found else []
+        return "".join(words(shared) if shared else text for text, shared in parts).replace("\\'", "'")
+
+    for name, sentence in (
+            ("ACCOUNT_PRIVACY", "If you delete your account, your account number goes into the server's log and "
+                                "may reach the owner in a Telegram message, so that a restored backup does not "
+                                "bring you back."),
+            ("ACCOUNT_PRIVACY", "Copies in database backups are deleted within about 40 days."),
+            ("ACCOUNT_PRIVACY", f"a cookie that keeps you signed in for up to {accounts.SESSION_DAYS} days"),
+            ("ACCOUNT_PRIVACY", "your request is kept with your email, also while it waits for an answer"),
+            ("ACCOUNT_PRIVACY", "the ticker and your question go to the AI provider whose key you use"),
+            ("ACCOUNT_PRIVACY", "If you hold the ticker, your shares, average cost, stop, trim level, thesis and "
+                                "sector for it go too."),
+            ("ACCOUNT_PRIVACY", "If you only watch it, your note goes too."),
+            ("ACCOUNT_PRIVACY", "POLITICIAN TRADES also sends the list of tickers you hold."),
+            ("ACCOUNT_PRIVACY", "Model Court sends only the ticker and your question."),
+            ("ACCOUNT_PRIVACY", "Your name, email and profile are not sent."),
+            ("VISITOR_PRIVACY", "Unless you ask for access or unlock with a key, nothing about you is saved"),
+            ("VISITOR_PRIVACY", "keeps when you signed in, what you used the key for and when, and the research "
+                                "you ran"),
+            ("VISITOR_PRIVACY", f"sets a sign-in cookie, for up to {store.SESSION_DAYS} days"),
+            ("VISITOR_PRIVACY", "the ticker and your question go to the AI provider"),
+            ("VISITOR_PRIVACY", "for each ticker, the last "
+                                + re.search(r"const HIST_LIMIT = (\d+);", files["js/app.js"])[1]
+                                + " verdicts made with your own AI key"),
+            ("VISITOR_PRIVACY", "until you sign out, press CLEAR SAVED RESEARCH under BRING YOUR OWN KEY, or clear "
+                                "your browser's data"),
+            *((name, sentence) for name in ("ACCOUNT_PRIVACY", "VISITOR_PRIVACY") for sentence in (
+                "If you use your own AI key, it is held in that browser tab, goes to this server with each "
+                "request to be passed to the provider, and is not saved.",
+                "The server's log keeps your internet address, the pages and tickers you open and any question "
+                "you type for research",
+                "It may also keep the type of browser you use.",
+                "This server looks up tickers at Yahoo Finance, without your name or internet address."))):
+        check(f"{name} says: {sentence[:48]}...", sentence in words(name))
+
+    # What a customer's prompts hold, which the sentences above spell out.
+    api._rate_limit_store.clear()
+    ruth.post("/api/profile", json={"name": "RUTHNAME", "experience": "new", "risk": "aggressive",
+                                    "horizon": "over5y", "sectors": ["RUTHTASTE"]})
+    ruth.post("/api/positions", json={
+        "ticker": "HELD", "shares": 7171, "avg_cost": 7272, "stop_loss": 7373, "trim_at": 7474,
+        "buy_date": "2021-07-17", "thesis": "RUTHTHESIS", "sector": "RUTHSECTOR"})
+    ruth.post("/api/positions", json={"ticker": "ELSE", "shares": 8181, "avg_cost": 8282, "thesis": "OTHERTHESIS"})
+    ruth.post("/api/watchlist", json={"ticker": "SEEN", "note": "RUTHNOTE", "sector": "WATCHSECTOR"})
+    sent = []
+    research._call = lambda prompt, *a, **k: sent.append(prompt) or "stand-in reply"
+    keys = {"X-Provider": "groq", "X-Provider-Key": "gsk_" + "r" * 40,
+            "X-Perplexity-Key": "pplx-" + "r" * 40, "X-Gemini-Key": "AIza" + "r" * 35}
+    private = {"shares": "7171", "average cost": "7272", "stop": "7373", "trim level": "7474",
+               "thesis": "RUTHTHESIS", "sector": "RUTHSECTOR", "note": "RUTHNOTE", "question": "RUTHQUESTION",
+               "other tickers": "ELSE", "another holding": "8181", "its cost": "8282", "its thesis": "OTHERTHESIS",
+               "watched sector": "WATCHSECTOR", "buy date": "2021-07-17", "name": "RUTHNAME",
+               "tastes": "RUTHTASTE", "email": "ruth@example.com"}
+
+    def reached(method, path, **kw):
+        """Which of Ruth's own things a run put in front of an AI."""
+        sent.clear()
+        api._rate_limit_store.clear()
+        status = ruth.request(method, path, headers=keys, **kw).status_code
+        text = "\n".join(sent)
+        return status, bool(sent), {name for name, mark in private.items() if mark in text}
+
+    held = {"shares", "average cost", "stop", "trim level", "thesis", "sector"}
+    for stage, extra in (("report", {"question"}), ("context", set()), ("policy", {"other tickers"}),
+                         ("patterns", set())):
+        check(f"a ticker she holds, {stage}: what the AI gets",
+              reached("GET", f"/api/byok/HELD/{stage}?question=RUTHQUESTION"), (200, True, held | extra))
+    check("...and for the verdict", reached("POST", "/api/byok/HELD/synthesis", json={"report": "r"}),
+          (200, True, held))
+    check("a ticker she only watches: her note",
+          reached("GET", "/api/byok/SEEN/context"), (200, True, {"note"}))
+    check("Model Court gets the ticker and the question",
+          reached("POST", "/api/model-court/HELD?question=RUTHQUESTION"), (200, True, {"question"}))
+    check("the old promise about backups is gone", "expire later" in copy, False)
+
+    before, profile = views.split("export async function renderProfile")
+    check("the first screen and PROFILE link to it",
+          ['href="/privacy"' in before, "'/privacy'" in profile], [True, True])
+    # Both can sit over a run that was paid for, and leaving the page ends it.
+    check("...in a new tab, because leaving the page ends a run and forgets an AI key",
+          (re.findall(r'<a [^>]*href="/privacy"[^>]*>', before),
+           re.findall(r"\{ href: '/privacy'[^}]*\}", profile)),
+          (['<a class="ld-link" href="/privacy" target="_blank" rel="noopener">'],
+           ["{ href: '/privacy', target: '_blank', rel: 'noopener' }"]))
+    check("a sign-in stopped by the database is told what is known, and no more",
+          re.search(r"\bwaking: +'(.*)',", views)[1],
+          "ARGUS could not reach its database just now. Please sign in again in a few minutes.")
 
 
 def report():

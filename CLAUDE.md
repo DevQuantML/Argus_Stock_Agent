@@ -72,9 +72,12 @@ tools/setup_wizard.py         guided .env key setup — python main.py setup
 static/                       frontend — index.html, style.css, js/*.js (ES modules)
 scripts/verify_*.py           free harnesses — run before any PR
 scripts/copy_database.py      copies one ARGUS Postgres into another, empty one: all or nothing
+ops/backup/                   the nightly backup image: argus-backup.sh and its Dockerfile. A separate
+                               Cloud Run job, not part of the app
 docs/HANDOFF.md               design decisions, open items, verification log
 docs/ACCOUNTS.md              turning on Google sign-in, approving and suspending customers
 docs/DATABASE.md              moving the live database from Cloud SQL to Neon's free plan
+docs/BACKUPS.md               the nightly backup: setting it up, checking it, restoring from it
 docs/SETUP.md                 bring-your-own-key walkthrough — Groq (free) / Perplexity (paid)
 ```
 
@@ -188,6 +191,7 @@ inspector drawer. Command-driven with click fallbacks on every action.
 
 ```
 index.html            boot overlay + terminal shell
+privacy.html          /privacy: headings only, filled in by js/privacy.js from copy.js
 js/theme-boot.js      accent/tempo/CRT before first paint (plain, blocking)
 js/theme.js           preference store + typing tempo
 js/app.js             boot, state, command parser, staged pipeline
@@ -196,6 +200,7 @@ js/chart.js           SVG price chart + sparklines
 js/md.js              XSS-safe markdown
 js/api.js             fetch layer, tiered auth state, error normalisation
 js/copy.js            disclaimer / privacy / freshness — defined once, imported everywhere
+js/privacy.js         puts copy.js's wording on /privacy
 js/tour.js            five-step coach-mark orientation (no imports, no network)
 ```
 
@@ -203,9 +208,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   `script-src 'self'` and there must be zero external network requests. The
   source design pulled JetBrains Mono from Google Fonts; that is replaced by a
   system mono stack (`--mono`) because `font-src 'self'` blocks it.
-- **CSP is path-aware** (`api.py`): pages and `/static/*` get a same-origin
-  policy, API routes keep `default-src 'none'`. Inline `<script>` is blocked,
-  which is why `theme-boot.js` is an external blocking script.
+- **CSP is path-aware** (`api.py`): pages (`/`, `/privacy`) and `/static/*` get a
+  same-origin policy, API routes keep `default-src 'none'`. Inline `<script>` is
+  blocked, which is why `theme-boot.js` is an external blocking script.
 - **All colour goes through CSS custom properties.** `--accent` and its
   derivatives are swapped by `[data-accent]` on `<html>`. Never hardcode a
   colour in a component rule or an SVG presentation attribute — SVG attributes
@@ -230,9 +235,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
 - **Init steps are individually try/caught** in `app.js`. A single missing
   alias in `wire()` once silently killed the whole command line while every
   panel still looked healthy — failures now toast loudly.
-- Bump the `?v=` on `style.css`, `index.html` and **every** sub-module import
-  — `app.js`, `ui.js` and `views.js` each carry their own — together whenever
-  frontend files change. `grep -rn '?v=' static/` must show exactly one number,
+- Bump the `?v=` on `style.css`, `index.html`, `privacy.html` and **every**
+  sub-module import — `app.js`, `ui.js`, `views.js` and `privacy.js` each carry
+  their own — together whenever frontend files change. `grep -rn '?v=' static/` must show exactly one number,
   and `verify_consistency.py` fails the build if it does not. This is not
   housekeeping: two versions means two module instances and two `auth` objects,
   which shipped once already (see the gotcha below).
@@ -1095,6 +1100,8 @@ scripts/verify_postgres_store.py  store_postgres.py against a REAL local Postgre
                                    zero-setup; skips cleanly (exit 0) if none is reachable
 scripts/verify_copy_database.py   copy_database.py moves everything or nothing (needs a Postgres,
                                    like the one above)
+scripts/verify_backup.py          the nightly backup restores, or fails loudly (needs a Postgres, the
+                                   Postgres 16 tools and gpg; skips without them)
 scripts/verify_byok_visitor.py    anonymous self-funded research: opt-in, key-scoped, never persisted;
                                    also Model Court: session gate, dual-key, graceful degradation
 ```
@@ -1155,7 +1162,11 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   Approving one mints no guest key (`guest_key: null`). It is sticky, so a later
   form post with the same email cannot turn it back into a key request.
 - **Deleting an account also deletes that person's access requests**, so coming
-  back needs a new approval.
+  back needs a new approval. Deleting a request, there or in the admin view, also
+  takes the email off the guest keys made for it (`accounts.REMOVED_LABEL`).
+- **A deletion is recorded outside the database**, in one log line and one Telegram
+  message, because a restored backup brings the account back. The account number and
+  the time only, never the name or email.
 - **`PUBLIC_BASE_URL` decides the callback address, never the Host header**,
   which the caller writes.
 - **The Google button is a plain link.** The page policy is `form-action 'none'`.
@@ -1175,8 +1186,13 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   browser's sign-in has changed since, the server refuses with `401 session_changed`
   before the route runs, and the page starts again. Tabs also tell each other. A new
   `fetch` must go through `request()` in `api.js`, or it skips this.
-- **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
-  or sending anything new about them means changing it in the same commit.
+- **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers**, and
+  `VISITOR_PRIVACY` is one to everybody else. Storing, logging or sending anything
+  new about them means changing it in the same commit. So does keeping backups for
+  more than about 40 days.
+- **`GET /privacy` shows both to anyone**, so that it can be given to Google or a
+  payment company. It must not read the database: it has to open when that is away.
+  The server writes one thing into it, `CONTACT_EMAIL`, escaped.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket
   address in 15 minutes. Behind a proxy every visitor shares one socket address,
   so the old single count of 10 let one stranger lock everyone out. The shared
@@ -1194,14 +1210,57 @@ Whoever waits on the database makes everybody wait.
 - **Every wait has a limit** (`_LIMITS`): 5 s to connect, 3 s for a network that
   has gone silent. With no limit on the second, a connection dropped without a
   goodbye was still stuck two minutes later, with the whole site behind it.
-- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`,
-  on purpose: Cloud Run then keeps the previous revision serving, so a mistyped
-  `DATABASE_URL` cannot take the site down.
+- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`
+  and `DB_LAZY_START`, on purpose: Cloud Run then keeps the previous revision
+  serving, so a mistyped `DATABASE_URL` cannot take the site down.
+- **`DB_LAZY_START=1` gives that up so that a dead database cannot take the site
+  down either.** Opt-in, for Neon; `DB_AUTOSLEEP` wins when both are on. Start-up
+  makes no connection and refuses only a malformed address. The first call that
+  needs the database connects, creates the tables and seeds.
+  - A database that cannot be reached, or that answers but cannot be used
+    (read-only, no right to create tables), raises `DatabaseUnreachable`, a subclass of
+    `DatabaseUnavailable`, so the `except DatabaseUnavailable: raise` rule under
+    "Database sleep" covers it. The answer is a 503 with code `db_unreachable` and
+    **no** `X-Argus-DB`: that header makes the browser retry for 12 minutes.
+  - One failed attempt to connect answers everybody for 10 s, so that they do not
+    queue behind `_lock` for an attempt each. A single lost connection is not
+    remembered: the next caller reconnects.
+- **`require_auth`, `require_owner` and `require_session` are `def`, not `async def`.**
+  They read the session from the database, and on the event loop that wait would
+  hold up every visitor.
 - **Signed-out visitors never touch the database**, so an open tab cannot use up a
   free plan's hours. `verify_db_power.py` checks it. A new public route that reads
   the database breaks that.
 - **`psycopg2.ProgrammingError` on connect quotes the whole address, password
-  included.** Never log or print it.
+  included.** Never log or print it. An `OperationalError` names the host, and part
+  of the password when that has a `/` or an `@` in it. Log `store_postgres.reason(exc)`
+  instead, and raise `from None` where a traceback could print the original.
+
+## Nightly backups
+
+`ops/backup/argus-backup.sh` runs as its own Cloud Run job. Owner steps:
+`docs/BACKUPS.md`. Check a change with `verify_backup.py`.
+
+- **A file is stored only after it was opened again and restored** into a
+  throwaway Postgres. Keep that order: dump, encrypt, rehearse, copy, compare,
+  rename, signal. It gets its real name last and never over another file, so a
+  file with that name is always whole.
+- **Every tool that can take long runs through `limited`,** so that a stop request
+  works at once. The time limits of one night must add up to less than the job's 10
+  minutes; `verify_backup.py` adds them up.
+- **The tools' own error text is thrown away on purpose.** `pg_dump` names the
+  server and `pg_restore` quotes the row it stopped at, and the output goes to a
+  log. The script says which step failed, in one sentence.
+- **The image has no `/backups` folder, and the script never makes one.** Without
+  the mounted bucket it must fail, not store a file in a container that is about
+  to go.
+- **`gpg --decrypt` accepts a file that was never encrypted,** whatever the
+  passphrase, so the script asks for `DECRYPTION_OKAY`, not only exit code 0.
+- **A new table with sign-ins or tokens** has to be left out of a restore, like
+  `sessions` and `user_sessions`: `leave_out_sign_ins` in the script. The rehearsal
+  runs it too, so that no file is stored that a restore would refuse.
+- **Moving to a newer Postgres** means changing the image and the `PATH` line in
+  the script first: `pg_dump` refuses a server newer than itself.
 
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 

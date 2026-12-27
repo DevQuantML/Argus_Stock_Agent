@@ -294,8 +294,8 @@ corrected `avg_cost` still showed the original. On the machine where this was
 found, `config_local.py` still listed MELI months after it left the book.
 
 **Fixed.** `_live_book()` in `stock_data.py` reads `store.positions()` /
-`store.watchlist()`, falling back to the config seed only when the database
-cannot be read at all — the CLI case, since `main.py` never calls `bootstrap()`.
+`store.watchlist()`, falling back to the config seed only where there is no store
+at all. A store that cannot be read shows no holdings, never the samples.
 The three percentage computations there now round to 2dp, matching `api.py`.
 
 `pct_from_52w_high` is still 1dp and that is correct: `stock_data.py` is its only

@@ -36,9 +36,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -55,7 +57,7 @@ _tmp_db = tempfile.mkdtemp(prefix="argus-hardening-")
 os.environ["ARGUS_DB"] = str(Path(_tmp_db) / "hardening.db")
 
 # Empty, not removed: api.py loads .env, which refills a name that is absent.
-for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY"):
+for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "CONTACT_EMAIL"):
     os.environ[_name] = ""
 
 PASS, FAIL = [], []
@@ -274,6 +276,8 @@ def main():
 
     # ── What the browser is told to keep, and what may start a paid run ────
     _check_browser_headers(api, client)
+    _check_privacy_page(client)
+    _check_unlock_messages()
     _check_markdown_links()
 
     # ── 2. Prompt sanitiser ───────────────────────────────────────────────
@@ -1691,6 +1695,127 @@ def _check_browser_headers(api, client):
             os.environ["AGENT_SECRET"] = prev_secret
         api._rate_limit_store.clear()
         api._auth_fail_store.clear()
+
+
+class _Html(HTMLParser):
+    """A page the way a browser reads it: its tags, and the text in each element."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.tags, self.said, self._open = [], [], []
+        self.feed(source)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+        self._open.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+    def handle_endtag(self, tag):
+        while self._open and self._open.pop() != tag:
+            pass
+
+    def handle_data(self, data):
+        if data.strip():
+            self.said.append((self._open[-1] if self._open else "", data.strip()))
+
+    def after(self, heading):
+        """Everything said below a heading, up to the next one."""
+        at = [i for i, (tag, text) in enumerate(self.said) if text == heading]
+        if not at:
+            return None
+        rest = []
+        for tag, text in self.said[at[0] + 1:]:
+            if tag in ("h1", "h2"):
+                break
+            rest.append(text)
+        return " ".join(rest)
+
+
+def _check_privacy_page(client):
+    """GET /privacy: strangers read it, and the server writes one setting into it."""
+    os.environ["CONTACT_EMAIL"] = ""
+    r = client.get("/privacy")
+    drop = lambda h: {k: v for k, v in h.items() if k != "content-length"}  # noqa: E731
+    check("/privacy has the headers and the policy of the first page",
+          (r.status_code, drop(r.headers)), (200, drop(client.get("/").headers)))
+    page = _Html(r.text)
+    check("its headings", [text for tag, text in page.said if tag in ("h1", "h2")],
+          ["PRIVACY", "If you sign in with Google", "If you ask the owner for a key",
+           "If you only look around", "Contact"])
+    scripts = [a for tag, a in page.tags if tag == "script"]
+    check("it runs only this site's own script files",
+          (bool(scripts), [a for a in scripts if not (a.get("src") or "").startswith("/static/js/")],
+           [text for tag, text in page.said if tag == "script"]), (True, [], []))
+    script = (Path(__file__).resolve().parent.parent / "static" / "js" / "privacy.js").read_text(encoding="utf-8")
+    uses = sorted({a or b for a, b in re.findall(r"'(pv-[\w-]+)'|\$\('([^']+)'\)", script)})
+    ids = [a["id"] for _, a in page.tags if "id" in a]
+    check("the script that fills it in is on it, as a module",
+          [a.get("type") for a in scripts if (a.get("src") or "").split("?")[0] == "/static/js/privacy.js"],
+          ["module"])
+    check("...and every place it writes to is there",
+          (len(uses) > 3, [i for i in uses if i not in ids]), (True, []))
+    check("...and it leaves no place empty", [i for i in ids if i.startswith("pv-") and i not in uses], [])
+    check("no script or style is written into it",
+          [(tag, k) for tag, a in page.tags for k in a if tag == "style" or k == "style" or k.startswith("on")], [])
+    check("it asks no other site for anything",
+          [v for _, a in page.tags for k, v in a.items() if k in ("src", "href") and "//" in v
+           and not v.startswith("data:")], [])
+    check("it leads back to the terminal", ("a", "/") in [(tag, a.get("href")) for tag, a in page.tags], True)
+    check("without JavaScript it says why it is empty",
+          any(tag == "noscript" for tag, _ in page.tags) and "JavaScript" in r.text, True)
+
+    fallback = "Write to the person who gave you the address of this site."
+    check("with no CONTACT_EMAIL it says whom to write to", page.after("Contact"), fallback)
+    try:
+        os.environ["CONTACT_EMAIL"] = "owner@example.com"
+        page = _Html(client.get("/privacy").text)
+        check("CONTACT_EMAIL is shown instead",
+              ("owner@example.com" in (page.after("Contact") or ""), fallback in str(page.said)), (True, False))
+        check("...as an address to press", "mailto:owner@example.com" in [a.get("href") for _, a in page.tags], True)
+        for planted in ("a@b.co?bcc=x@y.co", "a@b.co&bcc=x@y.co", "a@b.co,x@y.co"):
+            os.environ["CONTACT_EMAIL"] = planted
+            link = next((a["href"] for _, a in _Html(client.get("/privacy").text).tags
+                         if (a.get("href") or "").startswith("mailto:")), "")
+            check(f"CONTACT_EMAIL={planted!r} is one address in the link, not a second recipient",
+                  (link.count("mailto:"), [c for c in "?&,;#" if c in link], unquote(link)),
+                  (1, [], "mailto:" + planted))
+        plain = [tag for tag, _ in page.tags]
+        for planted in ('"><img src=x>', "'><script>alert(1)</script>", "</p><h2>Contact</h2>"):
+            os.environ["CONTACT_EMAIL"] = planted
+            page = _Html(client.get("/privacy").text)
+            check(f"CONTACT_EMAIL={planted!r} stays text",
+                  (planted in (page.after("Contact") or ""), [tag for tag, _ in page.tags]), (True, plain))
+    finally:
+        os.environ["CONTACT_EMAIL"] = ""
+
+
+def _check_unlock_messages():
+    """Runs the part of views.js that says why an unlock failed."""
+    node = shutil.which("node")
+    if not node:
+        print("  SKIP  what the unlock screen says (node is missing)")
+        return
+    views = (Path(__file__).resolve().parent.parent / "static" / "js" / "views.js").read_text(encoding="utf-8")
+    branches = views.split("function wireUnlock()")[1]
+    branches = branches[branches.index("if (res.status === 429)"):branches.index("box.classList.remove('shake')")]
+    away = "ARGUS cannot reach its database right now."
+    cases = [{"status": 503, "code": "db_unreachable", "message": away},
+             {"status": 500, "code": "", "message": "internal server error"},
+             {"status": 401, "code": "", "message": "Not authorised"},
+             {"status": 401, "code": "guest_expired", "message": "this guest key has been revoked"}]
+    run = subprocess.run(
+        [node, "-e", "const say = new Function('res', 'err', process.argv[1] + '\\nreturn err.textContent;');"
+                     "console.log(JSON.stringify(JSON.parse(process.argv[2]).map(res => say(res, {}))));",
+         branches, json.dumps(cases)], capture_output=True, text=True, timeout=60)
+    check("the unlock screen's messages run under node", (run.returncode, run.stderr[-300:]), (0, ""))
+    said = json.loads(run.stdout or "[]")
+    check("a server that is in trouble is not a rejected key: its own message is shown",
+          said[:2], [away, "internal server error"])
+    check("...a wrong key is still only 'Rejected.', and a dead guest key keeps its reason",
+          said[2:], ["Rejected.", "this guest key has been revoked"])
 
 
 # Runs in node against static/js/md.js, which the browser loads as a module.

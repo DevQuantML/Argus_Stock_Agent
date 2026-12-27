@@ -27,6 +27,10 @@ MAX_WATCH = 50
 RUNS_PER_TICKER = 20
 RUNS_TOTAL = 100
 
+# What the owner's key list shows for a guest key whose request was removed. Its
+# label was that person's email.
+REMOVED_LABEL = "someone (request removed)"
+
 # Marks a customer's session token, so the lookup goes to user_sessions. The
 # owner's tokens come from token_urlsafe(), which never produces a dot.
 _TOKEN_PREFIX = "u."
@@ -210,16 +214,21 @@ def set_suspended(user_id: str, suspended: bool) -> bool:
     return changed > 0
 
 
-def delete_account(user_id: str) -> None:
+def delete_account(user_id: str) -> bool:
     """Erase the account and everything keyed to it, approval included, so a
-    later sign-in starts from a fresh request."""
+    later sign-in starts from a fresh request. False if it was already gone."""
     with _txn() as run:
         rows, _ = run("SELECT email, email_norm FROM users WHERE id = ?", (user_id,))
         if not rows:
-            return
-        run("DELETE FROM access_requests WHERE email_norm IN (?,?)",
-            (rows[0]["email_norm"], rows[0]["email"].strip().lower()))
-        run("DELETE FROM users WHERE id = ?", (user_id,))
+            return False
+        emails = rows[0]["email_norm"], rows[0]["email"].strip().lower()
+        # By address too, because a key can outlive its request. By the request as
+        # well, because LOWER() in SQLite knows only the letters A to Z.
+        run("UPDATE guest_keys SET label = ? WHERE LOWER(label) IN (?,?) OR label IN "
+            "(SELECT email FROM access_requests WHERE email_norm IN (?,?))", (REMOVED_LABEL, *emails, *emails))
+        run("DELETE FROM access_requests WHERE email_norm IN (?,?)", emails)
+        _, gone = run("DELETE FROM users WHERE id = ?", (user_id,))
+    return gone > 0
 
 
 # ── Books ─────────────────────────────────────────────────────────────────
