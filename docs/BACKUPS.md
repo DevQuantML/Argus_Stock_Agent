@@ -37,7 +37,8 @@ gcloud config set project "$PROJECT"
 ```
 
 If the window closes before you are done, open it again and repeat these three,
-and `export DB_SECRET` from step 3.
+and `export DB_SECRET` from step 3. If you were in the middle of step 3, start that
+step again: what you pasted is gone.
 
 You can repeat any step. If a command says that something *already exists*, or that
 you already own it, it is there from an earlier try: go on with the next box. Only
@@ -129,8 +130,11 @@ printf '%s' "$BACKUP_PASSPHRASE" | gcloud secrets versions add argus-backup-pass
   Check it. This must say `SAME`:
 
   ```bash
-  if [ "$(gcloud secrets versions access latest --secret="$DB_SECRET")" = "$LIVE_DATABASE_URL" ]; then echo SAME; else echo DIFFERENT; fi
+  if [ -n "$LIVE_DATABASE_URL" ] && [ "$(gcloud secrets versions access latest --secret="$DB_SECRET")" = "$LIVE_DATABASE_URL" ]; then echo SAME; else echo DIFFERENT; fi
   ```
+
+  If it says `DIFFERENT`, repeat the box that starts with `read` and the one under
+  *already exists*, then check again.
 
 **If the address changes later:** when the job uses the site's own secret, there is
 nothing to do here, because it follows the site. Otherwise repeat the boxes for a plain
@@ -278,10 +282,15 @@ If it says that the location is not supported, use a nearby one in the
 `--location` line, and leave the `--uri` line as it is.
 
 If it says that the job **already exists**, the timer from an earlier try is still
-there, with its old settings. To replace it, delete it and paste the box above again:
+there, with its old settings. This gives it the new ones:
 
 ```bash
-gcloud scheduler jobs delete argus-backup-nightly --location="$REGION"
+gcloud scheduler jobs update http argus-backup-nightly \
+  --location="$REGION" \
+  --schedule="17 2 * * *" --time-zone="Etc/UTC" \
+  --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/argus-backup:run" \
+  --http-method=POST \
+  --oauth-service-account-email="argus-backup@$PROJECT.iam.gserviceaccount.com"
 ```
 
 Try the timer once. Two minutes later the list should show one more file.
@@ -366,8 +375,13 @@ one stays as it is until you switch.
    ```
 
    It lists every table with its number of rows. If it says that `the data IS
-   restored` and only the counting failed, go on with 6. After any other message
-   nothing was written: solve what it says and run it again.
+   restored` and only the counting failed, go on with 6. If you stopped it yourself,
+   delete the new project, make another one and start again at step 4. After any other
+   message nothing was written: solve what it says and run it again.
+
+   **Only want to look at the old data? Stop here.** Look around in the new project's
+   **SQL Editor**, then delete the **new** project and the folder (step 9). Leave out
+   steps 6, 7, 8 and 10: they put the old data live and delete the database you use now.
 
 6. Repeat what happened after the backup was made, because it is not in there. In
    Neon, open the **new** project → **SQL Editor**.
@@ -404,15 +418,21 @@ one stays as it is until you switch.
    change while the person stays. Somebody who left and came back has a new number, and
    has to ask for access again.
 
-   **People you suspended** since then have a `suspended_at` only in the old project. In
-   the new project:
+   **People you suspended** since then are active again. If the old database still opens,
+   the list above shows who they are: they have a `suspended_at` only in the old project.
+   (For this, the list is safe to use even if you had to skip the check.) In the new
+   project:
 
    ```sql
    UPDATE users SET suspended_at = now()::text WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   **Access requests** that you deleted since then are back too, so delete them again,
-   and people you approved since then have to be approved again.
+   If the old database is gone, suspend them again on the site after step 7: **PROFILE**
+   → **ACCESS://ACCOUNTS**.
+
+   **Access requests** that you deleted since then are back too, and people you approved
+   since then have to be approved again. Do both on the site after step 7: **PROFILE** →
+   **ACCESS://REQUESTS**.
 
    **Keys you revoked** since then would work again. This cancels every guest key and
    the preview key. You can issue new ones afterwards.
