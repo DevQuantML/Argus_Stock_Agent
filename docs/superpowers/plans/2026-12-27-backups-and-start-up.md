@@ -99,3 +99,31 @@
 - [ ] **Step 4: Run them and see them pass**, then all the free harnesses and the Postgres ones
 - [ ] **Step 5: Update the documentation.** Say plainly what the setting costs: a wrong but well-formed address no longer blocks a deploy, so sign in after every deploy to check
 - [ ] **Step 6: Commit**
+
+---
+
+### Task 3: A public privacy page, and wording that matches the new behaviour
+
+Starts after Task 2 is merged into the branch, because both change `api.py`. For this task alone, the rule against changing `static/` does not apply.
+
+**Files:**
+- Create: `static/privacy.html`, `static/js/privacy.js`
+- Modify: `static/js/copy.js`, `static/index.html`, `static/style.css` (only if the page needs it), `static/js/*.js` (version number and one link), `api.py`, `.env.example`, `docs/ACCOUNTS.md`, `CLAUDE.md`
+- Test: `scripts/verify_accounts.py`, `scripts/verify_hardening.py`
+
+**Why:** A customer can only read what happens to their data after they reach the sign-in screen, and Google and payment companies ask for the address of a privacy page. Task 2 also sends something new about a customer to Telegram, and `ACCOUNT_PRIVACY` is a promise that has to say so.
+
+**Behaviour:**
+- `GET /privacy` is public, needs no database, and has the same page headers and policy as `/`. It is served even when the database is down.
+- The words come from `copy.js`: the page's script imports `ACCOUNT_PRIVACY`, `PRIVACY_NOTE` and `DISCLAIMER` and writes them with `textContent`. No sentence is written twice. A `noscript` line says the page needs JavaScript.
+- Headings: `PRIVACY`, `If you sign in with Google`, `If you ask the owner for a key`, `If you only look around`, `Contact`. The third is a new constant, `VISITOR_PRIVACY`: `If you use ARGUS without signing in, nothing about you is saved in its database. The server's log keeps your internet address, the pages and tickers you open and any question you type for research, as most websites do. Your browser keeps your display settings and recent searches on your own device.` Check each claim against the code first, and correct the sentence, not the code, where it is wrong.
+- `CONTACT_EMAIL` (optional, `.env.example`): shown under `Contact`, escaped by the server. Without it the page says `Write to the person who gave you the address of this site.`
+- The landing page and PROFILE link to `/privacy`.
+- `ACCOUNT_PRIVACY`: the third entry adds `If you delete your account, the owner gets a Telegram message with your account number, so that a restored backup does not bring you back.` The last entry's `Copies in database backups expire later.` becomes `Copies in database backups are deleted within about a month.`
+- Every `?v=` in `static/` goes to 49.
+
+- [ ] **Step 1: Write the failing checks**: `/privacy` answers 200 signed out and with the database down, carries the page policy, holds no inline script, shows an escaped `CONTACT_EMAIL` (try `"><img src=x>`), and the fallback line without it; each constant is defined once
+- [ ] **Step 2: Run them and see them fail**
+- [ ] **Step 3: Implement**
+- [ ] **Step 4: Run them, `verify_consistency.py` and the full free set; look at the page in a real browser at desktop and phone width with zero console errors and no request to another host**
+- [ ] **Step 5: Commit**
