@@ -1156,6 +1156,9 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   form post with the same email cannot turn it back into a key request.
 - **Deleting an account also deletes that person's access requests**, so coming
   back needs a new approval.
+- **A deletion is recorded outside the database**, in one log line and one Telegram
+  message, because a restored backup brings the account back. The account number and
+  the time only, never the name or email.
 - **`PUBLIC_BASE_URL` decides the callback address, never the Host header**,
   which the caller writes.
 - **The Google button is a plain link.** The page policy is `form-action 'none'`.
@@ -1194,14 +1197,31 @@ Whoever waits on the database makes everybody wait.
 - **Every wait has a limit** (`_LIMITS`): 5 s to connect, 3 s for a network that
   has gone silent. With no limit on the second, a connection dropped without a
   goodbye was still stuck two minutes later, with the whole site behind it.
-- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`,
-  on purpose: Cloud Run then keeps the previous revision serving, so a mistyped
-  `DATABASE_URL` cannot take the site down.
+- **A start-up that cannot reach the database is fatal** outside `DB_AUTOSLEEP`
+  and `DB_LAZY_START`, on purpose: Cloud Run then keeps the previous revision
+  serving, so a mistyped `DATABASE_URL` cannot take the site down.
+- **`DB_LAZY_START=1` gives that up so that a dead database cannot take the site
+  down either.** Opt-in, for Neon; `DB_AUTOSLEEP` wins when both are on. Start-up
+  makes no connection and refuses only a malformed address. The first call that
+  needs the database connects, creates the tables and seeds.
+  - A database that cannot be reached, or that answers but cannot be used
+    (read-only, no right to create tables), raises `DatabaseUnreachable`, a subclass of
+    `DatabaseUnavailable`, so the `except DatabaseUnavailable: raise` rule under
+    "Database sleep" covers it. The answer is a 503 with code `db_unreachable` and
+    **no** `X-Argus-DB`: that header makes the browser retry for 12 minutes.
+  - One failed attempt to connect answers everybody for 10 s, so that they do not
+    queue behind `_lock` for an attempt each. A single lost connection is not
+    remembered: the next caller reconnects.
+- **`require_auth`, `require_owner` and `require_session` are `def`, not `async def`.**
+  They read the session from the database, and on the event loop that wait would
+  hold up every visitor.
 - **Signed-out visitors never touch the database**, so an open tab cannot use up a
   free plan's hours. `verify_db_power.py` checks it. A new public route that reads
   the database breaks that.
 - **`psycopg2.ProgrammingError` on connect quotes the whole address, password
-  included.** Never log or print it.
+  included.** Never log or print it. An `OperationalError` names the host, and part
+  of the password when that has a `/` or an `@` in it. Log `store_postgres.reason(exc)`
+  instead, and raise `from None` where a traceback could print the original.
 
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 

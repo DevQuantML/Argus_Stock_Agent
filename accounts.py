@@ -210,16 +210,17 @@ def set_suspended(user_id: str, suspended: bool) -> bool:
     return changed > 0
 
 
-def delete_account(user_id: str) -> None:
+def delete_account(user_id: str) -> bool:
     """Erase the account and everything keyed to it, approval included, so a
-    later sign-in starts from a fresh request."""
+    later sign-in starts from a fresh request. False if it was already gone."""
     with _txn() as run:
         rows, _ = run("SELECT email, email_norm FROM users WHERE id = ?", (user_id,))
         if not rows:
-            return
+            return False
         run("DELETE FROM access_requests WHERE email_norm IN (?,?)",
             (rows[0]["email_norm"], rows[0]["email"].strip().lower()))
-        run("DELETE FROM users WHERE id = ?", (user_id,))
+        _, gone = run("DELETE FROM users WHERE id = ?", (user_id,))
+    return gone > 0
 
 
 # ── Books ─────────────────────────────────────────────────────────────────

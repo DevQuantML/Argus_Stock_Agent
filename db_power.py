@@ -64,6 +64,15 @@ class DatabaseUnavailable(Exception):
         self.retry_after = retry_after
 
 
+class DatabaseUnreachable(DatabaseUnavailable):
+    """DB_LAZY_START mode: the database does not answer, and nothing here can
+    start it. A subclass, so every `except DatabaseUnavailable: raise` lets it
+    through too."""
+
+    def __init__(self):
+        super().__init__("database cannot be reached", retry_after=60)
+
+
 # ── Configuration ─────────────────────────────────────────────────────────
 
 def _instance() -> tuple[str, str] | None:
