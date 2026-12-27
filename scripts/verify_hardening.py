@@ -277,6 +277,7 @@ def main():
     # ── What the browser is told to keep, and what may start a paid run ────
     _check_browser_headers(api, client)
     _check_privacy_page(client)
+    _check_unlock_messages()
     _check_markdown_links()
 
     # ── 2. Prompt sanitiser ───────────────────────────────────────────────
@@ -1789,6 +1790,32 @@ def _check_privacy_page(client):
                   (planted in (page.after("Contact") or ""), [tag for tag, _ in page.tags]), (True, plain))
     finally:
         os.environ["CONTACT_EMAIL"] = ""
+
+
+def _check_unlock_messages():
+    """Runs the part of views.js that says why an unlock failed."""
+    node = shutil.which("node")
+    if not node:
+        print("  SKIP  what the unlock screen says (node is missing)")
+        return
+    views = (Path(__file__).resolve().parent.parent / "static" / "js" / "views.js").read_text(encoding="utf-8")
+    branches = views.split("function wireUnlock()")[1]
+    branches = branches[branches.index("if (res.status === 429)"):branches.index("box.classList.remove('shake')")]
+    away = "ARGUS cannot reach its database right now."
+    cases = [{"status": 503, "code": "db_unreachable", "message": away},
+             {"status": 500, "code": "", "message": "internal server error"},
+             {"status": 401, "code": "", "message": "Not authorised"},
+             {"status": 401, "code": "guest_expired", "message": "this guest key has been revoked"}]
+    run = subprocess.run(
+        [node, "-e", "const say = new Function('res', 'err', process.argv[1] + '\\nreturn err.textContent;');"
+                     "console.log(JSON.stringify(JSON.parse(process.argv[2]).map(res => say(res, {}))));",
+         branches, json.dumps(cases)], capture_output=True, text=True, timeout=60)
+    check("the unlock screen's messages run under node", (run.returncode, run.stderr[-300:]), (0, ""))
+    said = json.loads(run.stdout or "[]")
+    check("a server that is in trouble is not a rejected key: its own message is shown",
+          said[:2], [away, "internal server error"])
+    check("...a wrong key is still only 'Rejected.', and a dead guest key keeps its reason",
+          said[2:], ["Rejected.", "this guest key has been revoked"])
 
 
 # Runs in node against static/js/md.js, which the browser loads as a module.

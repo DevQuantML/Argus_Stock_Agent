@@ -372,37 +372,48 @@ one stays as it is until you switch.
 6. Repeat what happened after the backup was made, because it is not in there. In
    Neon, open the **new** project → **SQL Editor**.
 
-   People who deleted their account since then are back, and must be deleted again.
-   If the old database still opens, run this in both projects:
+   **People who deleted their account** since then are back, and must be deleted
+   again. ARGUS left you a note about each of them, with the account number and the
+   time: `A customer deleted their account: ...`. Search for those words in Telegram.
+   If you have not set that up, search the log of your ARGUS service in Cloud Run.
+   [`ACCOUNTS.md`](ACCOUNTS.md#4-before-you-open-it-to-everyone) says more about these
+   notes.
+
+   For every note with a later time than the one in the backup's name, put the account
+   number in all three places and run this in the **new** project. A note too many does
+   no harm.
 
    ```sql
-   SELECT google_sub, created_at, suspended_at, email FROM users ORDER BY google_sub;
+   UPDATE guest_keys SET label = 'someone (request removed)' WHERE lower(label) IN
+     (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+   DELETE FROM access_requests WHERE email_norm IN
+     (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+   DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   `google_sub` is Google's number for a person. Go by that and never by the email,
-   which can change while the person stays. Two kinds of people left:
-
-   - whoever is in the new project and not in the old one
-   - whoever is in both with a different `created_at`. They came back later, and the
-     account they had deleted must not return. They will have to ask for access again.
-
-   If the old database no longer opens, find the ones you know of in the new project.
-
-   For each person who left, in the **new** project, with their number in both lines:
+   If the old database still opens, check that you missed nobody. Run this in both
+   projects:
 
    ```sql
-   DELETE FROM access_requests USING users WHERE users.google_sub = 'THEIR-GOOGLE-SUB' AND access_requests.email_norm IN (users.email_norm, lower(users.email));
-   DELETE FROM users WHERE google_sub = 'THEIR-GOOGLE-SUB';
+   SELECT id, suspended_at, email FROM users ORDER BY id;
    ```
 
-   Whoever has a `suspended_at` only in the old project was suspended since then. In
+   `id` is the account number. Whoever is in the new project and not in the old one has
+   left: delete them in the same way. Go by the number and never by the email, which can
+   change while the person stays. Somebody who left and came back has a new number, and
+   has to ask for access again.
+
+   **People you suspended** since then have a `suspended_at` only in the old project. In
    the new project:
 
    ```sql
-   UPDATE users SET suspended_at = now()::text WHERE google_sub = 'THEIR-GOOGLE-SUB';
+   UPDATE users SET suspended_at = now()::text WHERE id = 'ACCOUNT-NUMBER';
    ```
 
-   A key you revoked since then would work again. This cancels every guest key and
+   **Access requests** that you deleted since then are back too, so delete them again,
+   and people you approved since then have to be approved again.
+
+   **Keys you revoked** since then would work again. This cancels every guest key and
    the preview key. You can issue new ones afterwards.
 
    ```sql
@@ -425,6 +436,10 @@ one stays as it is until you switch.
    ```bash
    rm -r ~/argus-restore
    ```
+
+10. Once the new database works, delete the old Neon project, within 30 days. It keeps
+    everybody who deletes their account from now on, and your privacy page promises
+    that copies are gone within about 40 days.
 
 This also works without Google, on any computer with Docker and the ARGUS files.
 Save your monthly copy as `~/argus-restore/backup.dump.gpg` instead of copying it in

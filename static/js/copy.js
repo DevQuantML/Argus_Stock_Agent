@@ -77,8 +77,9 @@ export const VISITOR_PRIVACY = [
   'When you run AI research, the ticker and your question go to the AI provider. Model '
   + 'Court can send them to two.',
   ...EVERYONE_PRIVACY,
-  'Your browser keeps your settings, and each verdict made with your own AI key, on '
-  + 'your own device.',
+  'Your browser keeps your settings on your own device, and, for each ticker, the last '
+  + '20 verdicts made with your own AI key. The verdicts stay there until you sign out, '
+  + 'press CLEAR SAVED RESEARCH under BRING YOUR OWN KEY, or clear your browser\'s data.',
 ];
 
 /* What the numbers on screen actually are. Surfaced on the landing, in the

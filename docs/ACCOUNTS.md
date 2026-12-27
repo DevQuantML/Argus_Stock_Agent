@@ -99,10 +99,13 @@ so for up to 30 days, unless you SUSPEND them.
   copy each line somewhere safe within the 30 days.
 
   You need the notes because a backup from before the deletion brings the account
-  back. After restoring one, delete the account again: put the number in both
+  back. After restoring one, delete the account again: put the number in all three
   places below and run this in the restored database (at Neon: **SQL Editor**).
+  Step 6 of [Restoring](BACKUPS.md#restoring) says what else to repeat.
 
   ```sql
+  UPDATE guest_keys SET label = 'someone (request removed)' WHERE lower(label) IN
+    (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
   DELETE FROM access_requests WHERE email_norm IN
     (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
   DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';

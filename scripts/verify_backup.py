@@ -18,7 +18,7 @@ What this guards:
     that hangs or a run that is told to stop
   - the unencrypted copy, and the throwaway server, are gone after every run
   - no address, password, passphrase or customer's data is ever printed
-  - the SQL in docs/BACKUPS.md removes who left, and nobody else
+  - the SQL in docs/BACKUPS.md and docs/ACCOUNTS.md removes who left, and nobody else
 
 Run:  python scripts/verify_backup.py
 Exit: 0 all passed (or skipped), 1 any failed (or skipped with REQUIRE_BACKUP_TOOLS=1)
@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -89,6 +90,7 @@ sys.modules["store"] = store        # what api.py does when DATABASE_URL is set
 # PLANTED marks everything that must never be printed.
 PASSPHRASE = "correct PLANTED-PASSPHRASE $HOME `id` \"battery\" 'staple' \\ é"
 EMAIL = "asha-PLANTED@example.com"
+MOVED = "asha-moved-PLANTED@example.com"
 AWKWARD = "PLANTED tab\there, new\nline, \\N, \\., back\\slash, \"quotes\", ' , ₹ 日本 \u2028 end"
 
 DATABASES = ("bk_verify_from", "bk_verify_to", "bk_verify_empty", "bk_verify_older")
@@ -213,9 +215,13 @@ def structure(url):
         "WHERE schemaname = 'public' ORDER BY 1")]
 
 
-def guide_sql(marker):
-    """The SQL box in docs/BACKUPS.md that contains this."""
-    boxes = re.findall(r"```sql\n(.*?)```", (ROOT / "docs" / "BACKUPS.md").read_text(encoding="utf-8"), re.S)
+def guide(page):
+    return (ROOT / "docs" / page).read_text(encoding="utf-8")
+
+
+def guide_sql(marker, page="BACKUPS.md"):
+    """The SQL box in a guide that contains this, without the guide's indentation."""
+    boxes = [textwrap.dedent(box) for box in re.findall(r"```sql\n(.*?)```", guide(page), re.S)]
     return next((box for box in boxes if marker in box), "SELECT NULL, NULL, NULL, NULL")
 
 
@@ -231,11 +237,13 @@ def fill():
     store.upsert_position("MSFT", {"shares": 3})               # the rest stays NULL
     store.add_watch("NVDA", note=AWKWARD)
     store.save_profile({"name": "Owner PLANTED"})
-    for label in ("first", "second", "deleted"):
+    # Three had a guest key before they had an account. EMAIL has since moved to MOVED.
+    for label in (EMAIL, EMAIL.upper(), MOVED.title(), "Three@Example.com", "two@example.com",
+                  "first", "second", "deleted"):
         last_key, _, _ = store.create_guest_key(label)
     sql(FROM, f"DELETE FROM guest_keys WHERE id = {last_key}")
     store.save_research_run("AAPL", "full", "owner", None, {"report": AWKWARD})
-    for email in ("one@example.com", EMAIL):
+    for email in ("one@example.com", EMAIL, MOVED, "Three@Example.com", "two@example.com"):
         store.create_access_request(email, email.lower(), AWKWARD)
     owner, _ = store.create_session()
     for sub, email in (("sub-1", EMAIL), ("sub-3", "three@example.com"), ("sub-2", "two@example.com")):
@@ -245,6 +253,7 @@ def fill():
         book = accounts.UserBook(user_id)
         book.upsert_position("TSLA", {"shares": 5, "thesis": AWKWARD})
         book.save_run("TSLA", "full", {"report": AWKWARD})
+    accounts.admit("sub-1", MOVED, "Asha PLANTED")
     store._reset_conn()
     return last_key, owner, user_id, customer
 
@@ -332,27 +341,52 @@ def main():
           store.create_guest_key("next")[0], last_key + 1)
     store._reset_conn()
 
-    # ── The guide's SQL, for what happened after the backup ──
+    # ── The guides' SQL, for what happened after the backup ──
     # In the live database one customer left, one left and came back, and one
     # stayed, was suspended, and has a new email address since the last sign-in.
     use(FROM)
     ids = {sub: accounts.admit(sub, email)[1] for sub, email in
-           (("sub-1", EMAIL), ("sub-2", "two-has-a-new-one@example.com"), ("sub-3", "three@example.com"))}
+           (("sub-1", MOVED), ("sub-2", "two-has-a-new-one@example.com"), ("sub-3", "three@example.com"))}
     for sub in ("sub-1", "sub-3"):
         accounts.delete_account(ids[sub])
     accounts.admit("sub-3", "three@example.com", open_to_all=True)
-    look = guide_sql("SELECT google_sub, created_at")
-    live, back = ({row[0]: row for row in sql(url, look)} for url in (FROM, TO))
-    left = sorted(str(sub) for sub in back if sub not in live or live[sub][1] != back[sub][1])
-    check("the guide finds who left, not who has a new email", left, ["sub-1", "sub-3"])
-    for sub in left:
-        sql(TO, guide_sql("DELETE FROM users").replace("THEIR-GOOGLE-SUB", sub))
-    check("...removes all there is about them",
-          ([s for (s,) in sql(TO, "SELECT google_sub FROM users")], EMAIL.lower() in repr(contents(TO)).lower()),
-          (["sub-2"], False))
+    pages = {page: guide_sql("DELETE FROM users", page) for page in ("BACKUPS.md", "ACCOUNTS.md")}
+    check("both guides delete a person with the same SQL", pages["BACKUPS.md"], pages["ACCOUNTS.md"])
+    note = "A customer deleted their account: "
+    check("the guide starts from the note that ARGUS leaves, in the words ARGUS uses",
+          [note in text for text in ((ROOT / "api.py").read_text(encoding="utf-8"), guide("BACKUPS.md"))],
+          [True, True])
+    check("the two guides point at each other",
+          ("(ACCOUNTS.md#4-before-you-open-it-to-everyone)" in guide("BACKUPS.md"),
+           "(BACKUPS.md#restoring)" in guide("ACCOUNTS.md")), (True, True))
+    look = guide_sql("SELECT id")
+    live, back = ({row[0] for row in sql(url, look)} for url in (FROM, TO))
+    check("the comparison finds who left, also the one who came back, and not who has a new email",
+          sorted(map(str, back - live)), sorted([ids["sub-1"], ids["sub-3"]]))
+    for page, sub, emails, their_keys in (("BACKUPS.md", "sub-1", (EMAIL, MOVED), 3),
+                                          ("ACCOUNTS.md", "sub-3", ("three@example.com",), 1)):
+        def theirs(row):
+            return any(mark.lower() in row.lower() for mark in (ids[sub], *emails))
+        was = contents(TO)
+        check(f"docs/{page}: that person is in the restored database (control)",
+              sorted(t for t, rows in was.items() if any(map(theirs, rows))),
+              ["access_requests", "guest_keys", "user_positions", "user_research_runs", "users"])
+        sql(TO, pages[page].replace("ACCOUNT-NUMBER", ids[sub]))
+        now = contents(TO)
+        check(f"docs/{page}: its SQL leaves no trace of who left",
+              [(t, row) for t, rows in now.items() for row in rows if theirs(row)], [])
+        check("...and changes nothing about anybody else",
+              {t: [row for row in rows if not theirs(row) and row not in now[t]] for t, rows in was.items()},
+              {t: [] for t in was})
+        new = [(t, "someone (request removed)" in row) for t, rows in now.items()
+               for row in rows if row not in was[t]]
+        check("...but the keys that person was given stay, under a neutral name",
+              new, [("guest_keys", True)] * their_keys)
+        sql(TO, pages[page].replace("ACCOUNT-NUMBER", ids[sub]))
+        check("...and running it once more does no harm", contents(TO), now)
     use(TO)
-    check("...and nothing of who stayed", list(accounts.UserBook(user_id).positions()), ["TSLA"])
-    sql(TO, guide_sql("SET suspended_at").replace("THEIR-GOOGLE-SUB", "sub-2"))
+    check("who stayed is still there, with the holdings", list(accounts.UserBook(user_id).positions()), ["TSLA"])
+    sql(TO, guide_sql("SET suspended_at").replace("ACCOUNT-NUMBER", ids["sub-2"]))
     check("the guide's SQL suspends", accounts.admit("sub-2", "two@example.com")[0], "suspended")
     sql(TO, guide_sql("SET revoked_at"))
     check("the guide's SQL revokes every key", sql(TO, "SELECT count(*) FROM guest_keys WHERE revoked_at IS NULL"), [(0,)])

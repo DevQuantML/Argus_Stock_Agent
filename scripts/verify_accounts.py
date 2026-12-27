@@ -211,11 +211,13 @@ def storage(accounts, store):
     token, _ = accounts.create_session(ann)
     # Ann had a guest key before she had an account.
     asked = next(r["email"] for r in store.list_access_requests() if r["email_norm"] == "ann@example.com")
-    keys = [store.create_guest_key(label)[0] for label in (asked, "bob@example.com")]
+    # There is no request under her new address: a key can outlive its request.
+    keys = [store.create_guest_key(label)[0]
+            for label in (asked, "ANN@Example.com", "Ann@New.Example", "bob@example.com")]
     accounts.delete_account(ann)
     labels = {k["id"]: k["label"] for k in store.list_guest_keys()}
     check("deleting an account takes the email off a guest key that person had",
-          [labels[i] for i in keys], ["someone (request removed)", "bob@example.com"])
+          [labels[i] for i in keys], ["someone (request removed)"] * 3 + ["bob@example.com"])
     left = {}
     with store.txn() as run:
         for table in tables:
@@ -970,7 +972,11 @@ def privacy(api, accounts, store):
                                 "you ran"),
             ("VISITOR_PRIVACY", f"sets a sign-in cookie, for up to {store.SESSION_DAYS} days"),
             ("VISITOR_PRIVACY", "the ticker and your question go to the AI provider"),
-            ("VISITOR_PRIVACY", "each verdict made with your own AI key"),
+            ("VISITOR_PRIVACY", "for each ticker, the last "
+                                + re.search(r"const HIST_LIMIT = (\d+);", files["js/app.js"])[1]
+                                + " verdicts made with your own AI key"),
+            ("VISITOR_PRIVACY", "until you sign out, press CLEAR SAVED RESEARCH under BRING YOUR OWN KEY, or clear "
+                                "your browser's data"),
             *((name, sentence) for name in ("ACCOUNT_PRIVACY", "VISITOR_PRIVACY") for sentence in (
                 "If you use your own AI key, it is held in that browser tab, goes to this server with each "
                 "request to be passed to the provider, and is not saved.",
