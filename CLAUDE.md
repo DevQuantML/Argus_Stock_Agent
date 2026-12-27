@@ -1215,7 +1215,11 @@ Whoever waits on the database makes everybody wait.
 
 - **A file is stored only after it was opened again and restored** into a
   throwaway Postgres. Keep that order: dump, encrypt, rehearse, copy, compare,
-  signal.
+  rename, signal. It gets its real name last and never over another file, so a
+  file with that name is always whole.
+- **Every tool that can take long runs through `limited`,** so that a stop request
+  works at once. The time limits of one night must add up to less than the job's 10
+  minutes; `verify_backup.py` adds them up.
 - **The tools' own error text is thrown away on purpose.** `pg_dump` names the
   server and `pg_restore` quotes the row it stopped at, and the output goes to a
   log. The script says which step failed, in one sentence.
@@ -1225,7 +1229,8 @@ Whoever waits on the database makes everybody wait.
 - **`gpg --decrypt` accepts a file that was never encrypted,** whatever the
   passphrase, so the script asks for `DECRYPTION_OKAY`, not only exit code 0.
 - **A new table with sign-ins or tokens** has to be left out of a restore, like
-  `sessions` and `user_sessions`.
+  `sessions` and `user_sessions`: `leave_out_sign_ins` in the script. The rehearsal
+  runs it too, so that no file is stored that a restore would refuse.
 - **Moving to a newer Postgres** means changing the image and the `PATH` line in
   the script first: `pg_dump` refuses a server newer than itself.
 

@@ -39,6 +39,11 @@ gcloud config set project "$PROJECT"
 If the window closes before you are done, open it again and repeat these three,
 and `export DB_SECRET` from step 3.
 
+You can repeat any step. If a command says that something *already exists*, or that
+you already own it, it is there from an earlier try: go on with the next box. Only
+the secrets in step 3 and the timer in step 7 need care, because the **old** value
+stays in them. Both steps say what to do.
+
 Switch on the services this needs, and get the ARGUS files:
 
 ```bash
@@ -81,6 +86,14 @@ read -rs BACKUP_PASSPHRASE
 printf '%s' "$BACKUP_PASSPHRASE" | gcloud secrets create argus-backup-passphrase --data-file=-
 ```
 
+If it says that the secret **already exists**, an older passphrase is still in it, and
+yours was not saved. This saves it. If you have backups from before, keep the older
+passphrase too: they still need it.
+
+```bash
+printf '%s' "$BACKUP_PASSPHRASE" | gcloud secrets versions add argus-backup-passphrase --data-file=-
+```
+
 **The database address.** Find `DATABASE_URL` in Cloud Run: your service → **Edit
 & deploy new revision** → **Variables & Secrets**.
 
@@ -104,6 +117,25 @@ printf '%s' "$BACKUP_PASSPHRASE" | gcloud secrets create argus-backup-passphrase
   ```bash
   printf '%s' "$LIVE_DATABASE_URL" | gcloud secrets create "$DB_SECRET" --data-file=-
   ```
+
+  If it says that the secret **already exists**, an older address is still in it, and
+  yours was not saved. The job would back up that other database and report success
+  every night. So do not skip this box, which saves yours:
+
+  ```bash
+  printf '%s' "$LIVE_DATABASE_URL" | gcloud secrets versions add "$DB_SECRET" --data-file=-
+  ```
+
+  Check it. This must say `SAME`:
+
+  ```bash
+  if [ "$(gcloud secrets versions access latest --secret="$DB_SECRET")" = "$LIVE_DATABASE_URL" ]; then echo SAME; else echo DIFFERENT; fi
+  ```
+
+**If the address changes later:** when the job uses the site's own secret, there is
+nothing to do here, because it follows the site. Otherwise repeat the boxes for a plain
+variable. The secret exists by then, so the one under *already exists* saves the new
+address.
 
 ## 4. Make an account for the job
 
@@ -175,14 +207,15 @@ Stored argus-2026-12-27T021702Z.dump.gpg (48211 bytes).
 ```
 
 `positions` is your own portfolio and `users` is your customers. If those numbers
-look wrong, the job has the address of another database.
+look wrong, the job has the address of another database: save the right one as in
+step 3, under *If the address changes later*, and start this step again.
 
 A run that fails ends with a line that starts with `argus-backup:` and says which
 step failed. The usual causes:
 
 | It says | Look at |
 |---|---|
-| `pg_dump could not read the database` | The address changed, Neon's free hours are used up, or the database is newer than Postgres 16 |
+| `pg_dump could not read the database` | The address changed: save the new one as in step 3, under *If the address changes later*. Or Neon's free hours are used up, or the database is newer than Postgres 16 |
 | `BACKUP_DIR (/backups) is not a folder` | The two `--add-volume` lines in step 5 were left out |
 | `could not write to /backups` | The last command of step 4 |
 
@@ -243,6 +276,13 @@ gcloud scheduler jobs create http argus-backup-nightly \
 
 If it says that the location is not supported, use a nearby one in the
 `--location` line, and leave the `--uri` line as it is.
+
+If it says that the job **already exists**, the timer from an earlier try is still
+there, with its old settings. To replace it, delete it and paste the box above again:
+
+```bash
+gcloud scheduler jobs delete argus-backup-nightly --location="$REGION"
+```
 
 Try the timer once. Two minutes later the list should show one more file.
 
@@ -325,31 +365,41 @@ one stays as it is until you switch.
    docker run --rm -e BACKUP_PASSPHRASE -e TARGET_DATABASE_URL -v ~/argus-restore:/files argus-backup restore /files/backup.dump.gpg
    ```
 
-   It lists every table with its number of rows. If anything goes wrong it writes
-   nothing, and says why.
+   It lists every table with its number of rows. If it says that `the data IS
+   restored` and only the counting failed, go on with 6. After any other message
+   nothing was written: solve what it says and run it again.
 
 6. Repeat what happened after the backup was made, because it is not in there. In
    Neon, open the **new** project → **SQL Editor**.
 
    People who deleted their account since then are back, and must be deleted again.
-   If the old database still opens, run this in both projects: whoever is only in the
-   new one had left. If it does not, delete the ones you know of.
+   If the old database still opens, run this in both projects:
 
    ```sql
-   SELECT email FROM users ORDER BY email;
+   SELECT google_sub, created_at, suspended_at, email FROM users ORDER BY google_sub;
    ```
 
-   For each of them, in the new project:
+   `google_sub` is Google's number for a person. Go by that and never by the email,
+   which can change while the person stays. Two kinds of people left:
+
+   - whoever is in the new project and not in the old one
+   - whoever is in both with a different `created_at`. They came back later, and the
+     account they had deleted must not return. They will have to ask for access again.
+
+   If the old database no longer opens, find the ones you know of in the new project.
+
+   For each person who left, in the **new** project, with their number in both lines:
 
    ```sql
-   DELETE FROM access_requests WHERE email_norm = lower('THEIR-EMAIL');
-   DELETE FROM users WHERE lower(email) = lower('THEIR-EMAIL');
+   DELETE FROM access_requests USING users WHERE users.google_sub = 'THEIR-GOOGLE-SUB' AND access_requests.email_norm IN (users.email_norm, lower(users.email));
+   DELETE FROM users WHERE google_sub = 'THEIR-GOOGLE-SUB';
    ```
 
-   For anyone you suspended since then:
+   Whoever has a `suspended_at` only in the old project was suspended since then. In
+   the new project:
 
    ```sql
-   UPDATE users SET suspended_at = now()::text WHERE lower(email) = lower('THEIR-EMAIL');
+   UPDATE users SET suspended_at = now()::text WHERE google_sub = 'THEIR-GOOGLE-SUB';
    ```
 
    A key you revoked since then would work again. This cancels every guest key and

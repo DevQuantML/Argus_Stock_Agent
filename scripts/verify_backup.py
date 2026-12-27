@@ -6,18 +6,22 @@ says that it did not.
 Spends nothing. Needs a real Postgres it may create scratch databases on, like
 verify_postgres_store.py: set DATABASE_URL, or have one on localhost:5432. Also
 needs bash, curl, gpg and the Postgres 16 tools on this machine. With anything
-missing it prints SKIPPED and says what.
+missing it prints SKIPPED and says what. REQUIRE_BACKUP_TOOLS=1 makes that a
+failure, so that CI cannot stop testing backups without anybody noticing.
 
 What this guards:
-  - every row comes back, and nobody is still signed in
+  - every row, key and counter comes back, and nobody is still signed in
   - a file that cannot be restored is never stored, and never reported as good
   - a restore never writes into a database that already holds something
-  - every failure exits non-zero and sends one /fail signal
+  - a good file is never overwritten or deleted by another run
+  - every failure exits non-zero and sends one /fail signal, and so does a tool
+    that hangs or a run that is told to stop
   - the unencrypted copy, and the throwaway server, are gone after every run
   - no address, password, passphrase or customer's data is ever printed
+  - the SQL in docs/BACKUPS.md removes who left, and nobody else
 
 Run:  python scripts/verify_backup.py
-Exit: 0 all passed (or skipped), 1 any failed
+Exit: 0 all passed (or skipped), 1 any failed (or skipped with REQUIRE_BACKUP_TOOLS=1)
 """
 import os
 import re
@@ -27,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,6 +49,9 @@ def check(name, got, want):
 
 
 def skip(why):
+    if os.getenv("REQUIRE_BACKUP_TOOLS") == "1":
+        print(f"FAILED — nothing was tested: {why}.")
+        sys.exit(1)
     print(f"SKIPPED — {why}.")
     sys.exit(0)
 
@@ -83,16 +91,16 @@ PASSPHRASE = "correct PLANTED-PASSPHRASE $HOME `id` \"battery\" 'staple' \\ é"
 EMAIL = "asha-PLANTED@example.com"
 AWKWARD = "PLANTED tab\there, new\nline, \\N, \\., back\\slash, \"quotes\", ' , ₹ 日本 \u2028 end"
 
-FROM_DB, TO_DB, EMPTY_DB = "bk_verify_from", "bk_verify_to", "bk_verify_empty"
-FROM, TO, EMPTY = (
+DATABASES = ("bk_verify_from", "bk_verify_to", "bk_verify_empty", "bk_verify_older")
+FROM, TO, EMPTY, OLDER = (
     _at._replace(path=f"/{name}", query="&".join(filter(None, [_at.query, "application_name=PLANTED"]))).geturl()
-    for name in (FROM_DB, TO_DB, EMPTY_DB))
+    for name in DATABASES)
 NOWHERE = "postgresql://someone:PLANTED-PASSWORD@localhost:1/nothing"
 
 BOX = Path(tempfile.mkdtemp(prefix="verify-backup-"))
 BOX.chmod(0o711)                    # run as root, the throwaway server is another user
-TMP, STORED, BLANK = BOX / "tmp", BOX / "stored", BOX / "blank"
-for _folder in (TMP, STORED, BLANK):
+TMP, STORED, BLANK, TWICE = BOX / "tmp", BOX / "stored", BOX / "blank", BOX / "twice"
+for _folder in (TMP, STORED, BLANK, TWICE):
     _folder.mkdir()
 TMP.chmod(0o711)
 
@@ -116,9 +124,21 @@ threading.Thread(target=LISTENER.serve_forever, daemon=True).start()
 PING = f"http://127.0.0.1:{LISTENER.server_port}/ping"
 
 
-def script(*args, override="", **env):
-    """Run the script; return (exit code, output). `override` is shell code that
-    replaces a tool, to break one step on purpose."""
+def script(*args, tools=None, override="", **env):
+    """Run the script; return (exit code, output).
+
+    `tools` replaces tools by shell code, to break one step on purpose. In that
+    code `real` is the tool itself and $SCRIPT the process id of the script.
+    `override` is shell code that runs after the script has defined its functions.
+    """
+    if tools:
+        folder = Path(tempfile.mkdtemp(dir=BOX))
+        folder.chmod(0o755)
+        for name, code in tools.items():
+            (folder / name).write_text(
+                f'#!/bin/bash\nreal() {{ {shutil.which(name, path=_PATH)} "$@"; }}\n{code}\n')
+            (folder / name).chmod(0o755)
+        override = f'export PATH="{folder}:$PATH" SCRIPT=$$\n{override}'
     command = ["bash", SCRIPT, *args]
     if override:
         command = ["bash", "-c", f'source "$1"; shift\n{override}\nmain "$@"', "verify", SCRIPT, *args]
@@ -183,8 +203,29 @@ def contents(url):
     return {t: sorted(map(repr, sql(url, f'SELECT * FROM "{t}"'))) for t in names}
 
 
+def structure(url):
+    """Indexes, constraints and counters: what a copy can lose without losing a row."""
+    return [sql(url, query) for query in (
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1",
+        "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE connamespace = 'public'::regnamespace ORDER BY 1, 2",
+        "SELECT sequencename, start_value, increment_by, last_value FROM pg_sequences "
+        "WHERE schemaname = 'public' ORDER BY 1")]
+
+
+def guide_sql(marker):
+    """The SQL box in docs/BACKUPS.md that contains this."""
+    boxes = re.findall(r"```sql\n(.*?)```", (ROOT / "docs" / "BACKUPS.md").read_text(encoding="utf-8"), re.S)
+    return next((box for box in boxes if marker in box), "SELECT NULL, NULL, NULL, NULL")
+
+
+def still_running(pids):
+    """Those of these processes that have not ended (one that has, has no command line)."""
+    return [pid for pid in pids.split() if (p := Path("/proc", pid, "cmdline")).exists() and p.read_bytes()]
+
+
 def fill():
-    """A book, keys, history and two customers, made by the app's own code."""
+    """A book, keys, history and three customers, made by the app's own code."""
     use(FROM)
     store.upsert_position("AAPL", {"shares": 0.1 + 0.2, "avg_cost": 1e-7, "thesis": AWKWARD})
     store.upsert_position("MSFT", {"shares": 3})               # the rest stays NULL
@@ -194,9 +235,10 @@ def fill():
         last_key, _, _ = store.create_guest_key(label)
     sql(FROM, f"DELETE FROM guest_keys WHERE id = {last_key}")
     store.save_research_run("AAPL", "full", "owner", None, {"report": AWKWARD})
-    store.create_access_request("one@example.com", "one@example.com", AWKWARD)
+    for email in ("one@example.com", EMAIL):
+        store.create_access_request(email, email.lower(), AWKWARD)
     owner, _ = store.create_session()
-    for sub, email in (("sub-1", EMAIL), ("sub-2", "two@example.com")):
+    for sub, email in (("sub-1", EMAIL), ("sub-3", "three@example.com"), ("sub-2", "two@example.com")):
         outcome, user_id = accounts.admit(sub, email, "Asha PLANTED", open_to_all=True)
         assert outcome == "ok"
         customer, _ = accounts.create_session(user_id)
@@ -208,7 +250,7 @@ def fill():
 
 
 def main():
-    fresh(FROM_DB, TO_DB, EMPTY_DB)
+    fresh(*DATABASES)
     last_key, owner, user_id, customer = fill()
     before = contents(FROM)
     counts = {table: len(rows) for table, rows in before.items()}
@@ -271,8 +313,10 @@ def main():
     check("a restore into an empty database succeeds", (code, out if code else ""), (0, ""))
     restored = {**before, "sessions": [], "user_sessions": []}
     check("...every table is the same, and nobody is signed in", contents(TO), restored)
+    check("...with every index, constraint and counter", structure(TO), structure(FROM))
     check("...and it was not a test of nothing",
-          (counts["sessions"], counts["user_sessions"], counts["users"]), (1, 2, 2))
+          (counts["sessions"], counts["user_sessions"], counts["users"], [len(x) > 2 for x in structure(FROM)]),
+          (1, 3, 3, [True] * 3))
     check("...and prints the number of rows", printed_counts(out),
           {table: len(rows) for table, rows in restored.items()})
     check("...and says what is left to do by hand",
@@ -288,6 +332,32 @@ def main():
           store.create_guest_key("next")[0], last_key + 1)
     store._reset_conn()
 
+    # ── The guide's SQL, for what happened after the backup ──
+    # In the live database one customer left, one left and came back, and one
+    # stayed, was suspended, and has a new email address since the last sign-in.
+    use(FROM)
+    ids = {sub: accounts.admit(sub, email)[1] for sub, email in
+           (("sub-1", EMAIL), ("sub-2", "two-has-a-new-one@example.com"), ("sub-3", "three@example.com"))}
+    for sub in ("sub-1", "sub-3"):
+        accounts.delete_account(ids[sub])
+    accounts.admit("sub-3", "three@example.com", open_to_all=True)
+    look = guide_sql("SELECT google_sub, created_at")
+    live, back = ({row[0]: row for row in sql(url, look)} for url in (FROM, TO))
+    left = sorted(str(sub) for sub in back if sub not in live or live[sub][1] != back[sub][1])
+    check("the guide finds who left, not who has a new email", left, ["sub-1", "sub-3"])
+    for sub in left:
+        sql(TO, guide_sql("DELETE FROM users").replace("THEIR-GOOGLE-SUB", sub))
+    check("...removes all there is about them",
+          ([s for (s,) in sql(TO, "SELECT google_sub FROM users")], EMAIL.lower() in repr(contents(TO)).lower()),
+          (["sub-2"], False))
+    use(TO)
+    check("...and nothing of who stayed", list(accounts.UserBook(user_id).positions()), ["TSLA"])
+    sql(TO, guide_sql("SET suspended_at").replace("THEIR-GOOGLE-SUB", "sub-2"))
+    check("the guide's SQL suspends", accounts.admit("sub-2", "two@example.com")[0], "suspended")
+    sql(TO, guide_sql("SET revoked_at"))
+    check("the guide's SQL revokes every key", sql(TO, "SELECT count(*) FROM guest_keys WHERE revoked_at IS NULL"), [(0,)])
+    store._reset_conn()
+
     after = contents(TO)
     code, out = script("restore", str(good))
     check("a second restore is refused", (code, "not empty" in out), (1, True))
@@ -297,7 +367,13 @@ def main():
     check("one table of somebody else's is enough to refuse", (code, "not empty" in out), (1, True))
     check("...and it is all there is afterwards",
           (contents(EMPTY), sql(EMPTY, "SELECT x FROM other.somebody_elses")), ({}, [(1,)]))
-    fresh(EMPTY_DB)
+    fresh("bk_verify_empty")
+    code, out = script("restore", str(good), TARGET_DATABASE_URL=EMPTY, tools={
+        "psql": 'sql=$(cat); [[ $sql != *gexec* ]] || exit 3; real "$@" <<<"$sql"'})
+    check("when only the count fails, it says that the data is restored",
+          (code, "data IS restored" in out, "Nothing was written" in out, "suspen" in out, contents(EMPTY)),
+          (1, True, False, True, restored))
+    fresh("bk_verify_empty")
     sql(EMPTY, "CREATE SEQUENCE watchlist")          # no table, but in the way of the last one
     code, out = script("restore", str(good), TARGET_DATABASE_URL=EMPTY)
     check("a restore that fails halfway writes nothing",
@@ -309,6 +385,10 @@ def main():
     check("a restore sends no signal", signals(), [])
 
     # ── Bad nights: nothing stored, one /fail signal, and the reason ──
+    use(OLDER)
+    store.bootstrap()
+    store._reset_conn()
+    sql(OLDER, "DROP TABLE user_sessions")
     a_file = BOX / "a-file"
     a_file.touch()
     for name, word, env in (
@@ -316,6 +396,7 @@ def main():
         ("a missing address", "DATABASE_URL", {"DATABASE_URL": ""}),
         ("an address in quotes", "DATABASE_URL", {"DATABASE_URL": f"'{FROM}'"}),
         ("a database without ARGUS in it", "users", {"DATABASE_URL": EMPTY}),
+        ("a database that a restore would refuse", "user_sessions", {"DATABASE_URL": OLDER}),
         ("a missing passphrase", "BACKUP_PASSPHRASE", {"BACKUP_PASSPHRASE": ""}),
         ("a passphrase with an empty first line", "BACKUP_PASSPHRASE", {"BACKUP_PASSPHRASE": "\nPLANTED"}),
         ("a folder that is not there", "BACKUP_DIR", {"BACKUP_DIR": str(BOX / "missing")}),
@@ -325,20 +406,46 @@ def main():
         code, out = script("backup", **env)
         check(f"{name} fails, by name", (code, word in out), (1, True))
         check(f"{name}: one /fail signal", signals(), ["/ping/fail"])
-    for name, override in {
-        "a file damaged while it was encrypted":
-            'gpg() { command gpg "$@" || return; while (($#)); do [[ $1 == --output && $2 == *.gpg ]] '
-            '&& truncate -s -20 "$2"; shift; done; true; }',
-        "a file damaged on its way to the folder":
-            'cp() { command cp "$@"; truncate -s -20 "${@: -1}"; }',
-        "a run that is told to stop halfway":
-            'pg_restore() { kill -TERM $$; command pg_restore "$@"; }',
+    for name, tools in {
+        "a file damaged while it was encrypted": {
+            "gpg": 'real "$@" || exit; while (($#)); do [[ $1 == --output && $2 == *.gpg ]] '
+                   '&& truncate -s -20 "$2"; shift; done; exit 0'},
+        "a file damaged on its way to the folder": {"cp": 'real "$@"; truncate -s -20 "${@: -1}"'},
     }.items():
-        code, out = script("backup", override=override)
+        code, out = script("backup", tools=tools)
         check(f"{name} is not a backup", (code, signals()), (1, ["/ping/fail"]))
+
+    # ── A tool that hangs, and a run that is told to stop ──
+    seen = BOX / "seen"
+    for tool in ("pg_dump", "gpg", "pg_restore", "cp"):
+        seen.write_text("")
+        began = time.monotonic()
+        code, out = script("backup", SEEN=str(seen), tools={
+            tool: 'echo half >"${@: -1}"; echo $$ >>"$SEEN"; kill -TERM $SCRIPT; exec sleep 20'})
+        check(f"a stop request during {tool} takes effect at once",
+              (code, time.monotonic() - began < 8, signals(), out.count("stopped before it finished")),
+              (1, True, ["/ping/fail"], 1))
+        check(f"...and ends {tool}", (seen.read_text() != "", still_running(seen.read_text())), (True, []))
+    limits = 'eval "real_$(declare -f limited)"; limited() { echo "$1" >>"$SEEN"; real_limited "${LIMIT:-$1}" "${@:2}"; }'
+    began = time.monotonic()
+    code, out = script("backup", SEEN=str(seen), LIMIT="1", override=limits, tools={"pg_dump": "exec sleep 20"})
+    check("a tool that hangs is ended by its time limit",
+          (code, time.monotonic() - began < 8, signals()), (1, True, ["/ping/fail"]))
     check("nothing is stored by any of them", list(BLANK.iterdir()), [])
     check("...and no folder is made up", (BOX / "missing").exists(), False)
     check("a command that does not exist is refused", script("backpu")[0] != 0, True)
+
+    # ── Two runs in the same second ──
+    clock = {"date": "echo 2026-01-02T030405Z"}
+    code, _ = script("backup", BACKUP_DIR=str(TWICE), tools=clock)
+    first = [(p.name, p.read_bytes()) for p in TWICE.iterdir()]
+    check("a run stores its file", (code, [name for name, _ in first]), (0, ["argus-2026-01-02T030405Z.dump.gpg"]))
+    for name, tools in (("a second run", clock),
+                        ("a second run that fails", {**clock, "cp": 'real "$@"; truncate -s -20 "${@: -1}"'})):
+        code, _ = script("backup", BACKUP_DIR=str(TWICE), tools=tools)
+        check(f"{name} in the same second leaves the first one's file alone",
+              (code, [(p.name, p.read_bytes()) for p in TWICE.iterdir()] == first), (1, True))
+    signals()
 
     # A signal address that accepts the call and never answers.
     with socket.create_server(("127.0.0.1", 0)) as silent:
@@ -347,11 +454,17 @@ def main():
           (code, len(list(BLANK.iterdir()))), (0, 1))
 
     # ── What reaches the tools ──
-    seen = BOX / "seen"
-    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=str(STORED), override=
-                     'gpg() { printf "%s\\n" "$@" >>"$SEEN"; env >>"$SEEN"; command gpg "$@"; }')
+    seen.write_text("")
+    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=str(STORED),
+                     tools={"gpg": 'printf "%s\\n" "$@" >>"$SEEN"; env >>"$SEEN"; real "$@"'})
     check("the passphrase is on no command line and in no tool's environment",
           (code, "--symmetric" in seen.read_text(), "PLANTED" in seen.read_text()), (0, True, False))
+    seen.write_text("")
+    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=str(STORED), override=limits)
+    seconds = [int(n) for n in seen.read_text().split()]
+    seconds += [int(n) for n in re.findall(r"pg_ctl [^|]*?--timeout=(\d+)", Path(SCRIPT).read_text(encoding="utf-8"))]
+    check("all time limits of a night together stay under the job's 10 minutes",
+          (code, len(seconds) > 10, sum(seconds) < 570), (0, True, True))
     pooled = "postgresql://me:a-pooler.b@ep-cool-lake-123-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
     direct = "postgresql://me:a-pooler.b@ep-cool-lake-123.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
     for name, url, want in (("a pooled address becomes the direct one", pooled, direct),
@@ -364,7 +477,7 @@ def main():
     for tool, args, env in (("pg_dump", ["backup"], {"DATABASE_URL": pooled}),
                             ("psql", ["restore", str(good)], {"TARGET_DATABASE_URL": pooled})):
         seen.write_text("")
-        script(*args, SEEN=str(seen), override=f'{tool}() {{ printf "%s\\n" "$@" >>"$SEEN"; return 1; }}', **env)
+        script(*args, SEEN=str(seen), tools={tool: 'printf "%s\\n" "$@" >>"$SEEN"; exit 1'}, **env)
         check(f"{tool} is given the direct address",
               (direct in seen.read_text(), pooled in seen.read_text()), (True, False))
 
@@ -380,7 +493,7 @@ try:
     main()
 finally:
     LISTENER.shutdown()
-    drop(FROM_DB, TO_DB, EMPTY_DB)
+    drop(*DATABASES)
     shutil.rmtree(BOX, ignore_errors=True)
 
 for n, got, want in PASS:

@@ -56,10 +56,12 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
       # The nightly backup: the script on its own, with the Postgres 16 tools this
-      # machine comes with, and then the image that runs it for real.
+      # machine comes with, and then the image that runs it for real. When a new
+      # ubuntu-latest no longer has those tools, this must fail and not skip.
       - run: python scripts/verify_backup.py
         env:
           DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+          REQUIRE_BACKUP_TOOLS: "1"
       - name: Back up and rehearse in the backup image
         run: |
           docker build -t argus-backup ops/backup

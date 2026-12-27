@@ -15,7 +15,7 @@
 
 PATH="/usr/lib/postgresql/16/bin:$PATH"     # Debian keeps some of the tools only there
 
-task='' work='' stored='' passphrase='' address=''
+task='' work='' partial='' passphrase='' address=''
 
 say() { printf '%s\n' "$*"; }
 
@@ -24,24 +24,35 @@ fail() {
   exit 1
 }
 
+# Runs a tool for at most this many seconds. In the background, because bash acts
+# on a stop request only between two commands, and `wait` is the one it interrupts.
+# Cloud Run kills the job 10 seconds after asking, and after 10 minutes in any
+# case, so the limits of a night add up to less than that. The tool's error text
+# goes here and not at each call, where it would take our own message with it.
+limited() {
+  timeout --kill-after=2 "$@" <&0 2>/dev/null &
+  wait "$!"
+}
+
 # ── Before and after ──────────────────────────────────────────────────────
 
 signal() {
   [[ -n ${HEALTHCHECK_URL:-} ]] || return 0
-  curl --silent --fail --max-time 5 --retry 2 --output /dev/null "${HEALTHCHECK_URL%/}$1" 2>/dev/null ||
+  limited 20 curl --silent --fail --max-time 5 --retry 2 --output /dev/null "${HEALTHCHECK_URL%/}$1" ||
     say "(The signal to HEALTHCHECK_URL could not be sent.)"
 }
 
 # Runs on every way out, a stop request included.
 finish() {
-  local status=$?
+  local status=$? tool
   trap '' TERM INT HUP
   trap - ERR
   set +e
+  for tool in $(jobs -pr); do kill "$tool"; wait "$tool"; done 2>/dev/null
   stop_server
   [[ -z $work ]] || rm -rf -- "$work"
   if ((status)); then
-    [[ -z $stored ]] || rm -f -- "$stored"
+    [[ -z $partial ]] || rm -f -- "$partial"
     [[ $task != backup ]] || signal /fail
   fi
   exit "$status"
@@ -68,8 +79,8 @@ read_address() {
 # The passphrase goes in through a pipe: a command line can be read by every
 # program on the machine.
 with_passphrase() {
-  gpg --batch --quiet --no-autostart --pinentry-mode loopback --passphrase-fd 3 "$@" \
-    3< <(printf '%s\n' "$passphrase") 2>/dev/null
+  limited 30 gpg --batch --quiet --no-autostart --pinentry-mode loopback --passphrase-fd 3 "$@" \
+    3< <(printf '%s\n' "$passphrase")
 }
 
 # A fixed --s2k-count (this is the highest) also keeps gpg from starting its key
@@ -82,35 +93,41 @@ encrypt() {
 # gpg also "decrypts" a file that was never encrypted, whatever the passphrase,
 # so its exit code is not enough.
 decrypt() {
-  with_passphrase --status-fd 1 --output "$work/opened" --decrypt "$1" | grep DECRYPTION_OKAY >/dev/null ||
+  { with_passphrase --status-fd 1 --output "$work/opened" --decrypt "$1" >"$work/status" &&
+    grep --quiet DECRYPTION_OKAY "$work/status"; } ||
     fail "opening the file failed: the passphrase is wrong, or the file is damaged."
+}
+
+# Lists what a restore puts back: everything but the rows of the two tables that
+# hold sign-ins. A backup is tested for this too, so that none is stored that a
+# restore would refuse.
+leave_out_sign_ins() {
+  limited 10 pg_restore --list "$work/opened" >"$work/list" &&
+    grep -vE ' TABLE DATA public (user_)?sessions ' "$work/list" >"$work/wanted" &&
+    (($(wc -l <"$work/list") - $(wc -l <"$work/wanted") == 2))
 }
 
 # ── The database ──────────────────────────────────────────────────────────
 
-# Runs the SQL on standard input, prints bare values.
+# Runs the SQL on standard input in this database; the answer is in $work/answer.
 ask() {
-  psql --no-psqlrc --no-password --quiet --tuples-only --no-align --field-separator=' ' \
-    --set=ON_ERROR_STOP=1 --dbname="$1" 2>/dev/null
+  limited 15 psql --no-psqlrc --no-password --quiet --tuples-only --no-align --field-separator=' ' \
+    --set=ON_ERROR_STOP=1 --dbname="$1" >"$work/answer"
 }
 
 print_counts() {
-  local counts table rows
-  counts=$(ask "$1" <<'SQL'
+  local table rows
+  ask "$1" <<'SQL' || return 1
 SELECT format('SELECT %L, count(*) FROM public.%I', tablename, tablename)
 FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename
 \gexec
 SQL
-  ) || fail "counting the restored rows failed."
-  while read -r table rows; do printf '  %-20s %8d rows\n' "$table" "$rows"; done <<<"$counts"
+  while read -r table rows; do printf '  %-20s %8d rows\n' "$table" "$rows"; done <"$work/answer"
 }
 
 # Postgres refuses to run as root, which is what the container runs as.
-as_server_user() {
-  if ((EUID)); then "$@"; else
-    (cd / && exec setpriv --reuid=postgres --regid=postgres --clear-groups "$@")
-  fi
-}
+server_user=()
+((EUID)) || server_user=(env --chdir=/ setpriv --reuid=postgres --regid=postgres --clear-groups)
 
 # A server of our own, reachable only through a socket in our private folder.
 start_server() {
@@ -119,35 +136,37 @@ start_server() {
     chmod 711 "$work"
     chown postgres:postgres "$work/server"
   fi
-  {
-    as_server_user initdb --pgdata="$work/server/data" --username=postgres --auth=trust \
-      --encoding=UTF8 --no-locale --no-sync --set=listen_addresses='' --set=fsync=off \
-      --set=unix_socket_directories="$work/server" &&
-      as_server_user pg_ctl start --pgdata="$work/server/data" --log="$work/server/log" \
-        --wait --timeout=60
-  } >/dev/null 2>&1 ||
+  # pg_ctl is not run with `limited`: stopped halfway, it leaves a server that
+  # nobody knows about. It is done in a moment, and has a limit of its own.
+  { limited 30 "${server_user[@]}" initdb --pgdata="$work/server/data" --username=postgres --auth=trust \
+    --encoding=UTF8 --no-locale --no-sync --set=listen_addresses='' --set=fsync=off \
+    --set=unix_socket_directories="$work/server" >/dev/null &&
+    "${server_user[@]}" pg_ctl start --pgdata="$work/server/data" --log="$work/server/log" --wait --timeout=20 \
+      >/dev/null 2>&1; } ||
     fail "the rehearsal failed: its throwaway Postgres server did not start."
 }
 
 stop_server() {
   [[ -n $work && -e $work/server/data/postmaster.pid ]] || return 0
-  as_server_user pg_ctl stop --pgdata="$work/server/data" --mode=immediate --wait >/dev/null 2>&1
+  "${server_user[@]}" pg_ctl stop --pgdata="$work/server/data" --mode=immediate --wait --timeout=5 >/dev/null 2>&1
 }
 
 # ── The three commands ────────────────────────────────────────────────────
 
 rehearse() {
-  local practice="host='$work/server' user=postgres dbname=postgres" found
+  local practice="host='$work/server' user=postgres dbname=postgres"
   decrypt "$1"
   start_server
-  pg_restore --exit-on-error --no-owner --no-acl --no-password --dbname="$practice" "$work/opened" >/dev/null 2>&1 ||
-    fail "the rehearsal failed: the file does not restore."
-  found=$(ask "$practice" <<<"SELECT count(*) FROM pg_tables
-    WHERE schemaname = 'public' AND tablename IN ('users', 'positions', 'meta')") || found=0
-  [[ $found == 3 ]] ||
+  limited 120 pg_restore --exit-on-error --no-owner --no-acl --no-password --dbname="$practice" \
+    "$work/opened" >/dev/null || fail "the rehearsal failed: the file does not restore."
+  { ask "$practice" <<<"SELECT count(*) FROM pg_tables
+    WHERE schemaname = 'public' AND tablename IN ('users', 'positions', 'meta')" &&
+    [[ $(<"$work/answer") == 3 ]]; } ||
     fail "the rehearsal failed: the tables users, positions and meta are not all there, so this is not an ARGUS database."
+  leave_out_sign_ins ||
+    fail "the rehearsal failed: the tables sessions and user_sessions are not both there, so a restore would refuse the file."
   say "The file opens and restores. It holds:"
-  print_counts "$practice"
+  print_counts "$practice" || fail "the rehearsal failed: counting the rows did not work."
   stop_server
 }
 
@@ -159,42 +178,45 @@ backup() {
   read_address DATABASE_URL
   name="argus-$(date -u +%Y-%m-%dT%H%M%SZ).dump.gpg"
 
-  pg_dump --format=custom --no-owner --no-acl --no-password --file="$work/dump" --dbname="$address" >/dev/null 2>&1 ||
-    fail "copying failed: pg_dump could not read the database in DATABASE_URL."
+  limited 180 pg_dump --format=custom --no-owner --no-acl --no-password --file="$work/dump" \
+    --dbname="$address" >/dev/null ||
+    fail "copying failed: pg_dump could not read the database in DATABASE_URL within 3 minutes."
   encrypt "$work/dump" "$work/$name" || fail "encrypting the copy failed."
   rm "$work/dump"
   say "Copied and encrypted. Trying the file out on a throwaway server."
   rehearse "$work/$name"
 
-  stored="$folder/$name"
-  cp "$work/$name" "$stored" 2>/dev/null || fail "storing the file failed: could not write to $folder."
-  cmp --silent "$work/$name" "$stored" || fail "storing the file failed: the copy in $folder is not the same."
-  stored=''                   # from here on it is a good backup, whatever happens
+  # Under a name of its own first, and never over another file: a second run in
+  # the same second wants the same name. Deleting $partial can only hit our own.
+  partial="$folder/.partial-${work##*.}"
+  limited 30 cp "$work/$name" "$partial" || fail "storing the file failed: could not write to $folder."
+  limited 20 cmp --silent "$work/$name" "$partial" ||
+    fail "storing the file failed: the copy in $folder is not the same."
+  limited 20 mv --no-clobber "$partial" "$folder/$name" || true     # what counts is whether it moved
+  [[ ! -e $partial && -f $folder/$name ]] ||
+    fail "storing the file failed: could not name it $name. Is there one already?"
   say "Stored $name ($(wc -c <"$work/$name") bytes)."
   signal ''
 }
 
 restore() {
-  local held
+  local counted=yes
   read_address TARGET_DATABASE_URL
   decrypt "$1"
-  held=$(ask "$address" <<<"SELECT count(*) FROM pg_tables
-    WHERE schemaname NOT IN ('pg_catalog', 'information_schema')") ||
+  leave_out_sign_ins || fail "the sign-ins in the file could not be left out. Nothing was written."
+  ask "$address" <<<"SELECT count(*) FROM pg_tables
+    WHERE schemaname NOT IN ('pg_catalog', 'information_schema')" ||
     fail "could not open the database in TARGET_DATABASE_URL. Nothing was written."
-  [[ $held == 0 ]] ||
+  [[ $(<"$work/answer") == 0 ]] ||
     fail "the database in TARGET_DATABASE_URL is not empty. Nothing was written. Make a new, empty one."
 
-  # Everything but the rows of the two tables that hold sign-ins.
-  pg_restore --list "$work/opened" >"$work/list" 2>/dev/null || fail "the file has no list of contents."
-  grep -vE ' TABLE DATA public (user_)?sessions ' "$work/list" >"$work/wanted"
-  (($(wc -l <"$work/list") - $(wc -l <"$work/wanted") == 2)) ||
-    fail "the sign-ins in the file could not be left out. Nothing was written."
-  pg_restore --exit-on-error --single-transaction --use-list="$work/wanted" --no-owner --no-acl \
-    --no-password --dbname="$address" "$work/opened" >/dev/null 2>&1 ||
+  # An hour: a person is waiting for this one, and it may be a slow line.
+  limited 3600 pg_restore --exit-on-error --single-transaction --use-list="$work/wanted" --no-owner --no-acl \
+    --no-password --dbname="$address" "$work/opened" >/dev/null ||
     fail "the restore failed. Nothing was written."
 
   say "Restored, and everyone is signed out:"
-  print_counts "$address"
+  print_counts "$address" || counted=no
   cat <<'TEXT'
 
 Left to do by hand, because it is newer than this backup. docs/BACKUPS.md says how:
@@ -202,6 +224,7 @@ Left to do by hand, because it is newer than this backup. docs/BACKUPS.md says h
   2. Suspend again anyone you suspended, and revoke again any key you revoked.
   3. Then change DATABASE_URL to this database, for the site and for the backup.
 TEXT
+  [[ $counted == yes ]] || fail "the data IS restored. Only counting its rows afterwards failed."
 }
 
 main() {
