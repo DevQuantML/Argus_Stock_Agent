@@ -120,7 +120,7 @@ Starts after Task 2 is merged into the branch, because both change `api.py`. For
 - `CONTACT_EMAIL` (optional, `.env.example`): shown under `Contact`, escaped by the server. Without it the page says `Write to the person who gave you the address of this site.`
 - The landing page and PROFILE link to `/privacy`.
 - `ACCOUNT_PRIVACY`: the third entry adds `If you delete your account, the owner gets a Telegram message with your account number, so that a restored backup does not bring you back.` The last entry's `Copies in database backups expire later.` becomes `Copies in database backups are deleted within about 40 days.` (Thirty days in the bucket, and seven more before Google really removes a deleted file.)
-- The note for `?signin=waking` says `ARGUS was asleep and is starting up`, which is wrong when the database cannot be reached. One sentence that is true in both cases replaces it: `ARGUS could not reach its database just now. Please sign in again in a minute.` Check where else that note's wording appears.
+- The note for `?signin=waking` says `ARGUS was asleep and is starting up`, which is wrong when the database cannot be reached. One sentence that is true in both cases replaces it: `ARGUS could not reach its database just now. Please sign in again in a few minutes.` Check where else that note's wording appears.
 - Every `?v=` in `static/` goes to 49.
 
 - [ ] **Step 1: Write the failing checks**: `/privacy` answers 200 signed out and with the database down, carries the page policy, holds no inline script, shows an escaped `CONTACT_EMAIL` (try `"><img src=x>`), and the fallback line without it; each constant is defined once
