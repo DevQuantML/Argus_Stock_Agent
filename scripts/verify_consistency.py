@@ -148,6 +148,24 @@ def main():
     check("...and syncTier() is gone with it",
           "syncTier" in app_code, False)
 
+    # Unlocking from CONFIG had a handler of its own, which skipped loading the
+    # book: the owner was signed in with no holdings on screen until a reload.
+    check("every unlock takes the same path",
+          (app_code.count("onUnlocked:"), bool(re.search(r"\bshowUnlock\b", app_code))),
+          (1, False))
+    # ...and only the first one starts the terminal: a second start attaches
+    # every listener twice.
+    check("the terminal is started once",
+          (app_code.count("startTerminal()"),
+           "if (!started) { started = true; ui.boot(lines, () => startTerminal()); return; }"
+           in app_code), (2, True))
+    # Every page used to be drawn straight into #out, so opening one wiped a paid
+    # run that was still writing there, or put two companies on one page.
+    writers = {f.name: n for f in sorted((ROOT / "static" / "js").glob("*.js"))
+               if (n := len(re.findall(r"""\$\(['"]out['"]\)|getElementById\(['"]out['"]\)""",
+                                       f.read_text(encoding="utf-8"))))}
+    check("only ui.showPage() touches the results pane", writers, {"ui.js": 1})
+
     # ── 5. A missing price is known by its wording ────────────────────────
     # A staged run labels what is left "not run" rather than "provider down",
     # and the server's sentence is all the page has to go on.

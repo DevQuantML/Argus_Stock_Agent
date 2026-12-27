@@ -76,6 +76,7 @@ def main():
     queues(api, store)
     unstorable(api, store)
     limits(api, store)
+    pages(api, accounts, store)
 
 
 def approve(store, email):
@@ -739,6 +740,12 @@ def limits(api, store):
               post("TOP", buy_date="2020-01-01", **top), 200)
         check(f"{who}: so are the negative ones",
               post("LOW", buy_date="2020-01-01", **{k: -v for k, v in top.items()}), 200)
+        # The profile page clears an emptied box by sending null.
+        post("TOP", stop_loss=None, buy_date=None)
+        held = client.get("/api/positions").json()["positions"]["TOP"]
+        check(f"{who}: a null clears that field and no other",
+              [held[k] for k in ("stop_loss", "buy_date", "trim_at")], [None, None, 1e9])
+        post("TOP", stop_loss=1e9, buy_date="2020-01-01")
         for held in ("LOW", "TOP"):
             api._rate_limit_store.clear()
             r = client.get("/api/portfolio/analytics")
@@ -747,6 +754,76 @@ def limits(api, store):
                   (200, True))
             client.delete(f"/api/positions/{held}")
         client.delete("/api/positions/OVER")
+
+
+def pages(api, accounts, store):
+    """Two tabs share one cookie, so a tab can outlive the sign-in it was opened with."""
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    import tools.perplexity_research as research
+    section("11. a page left open after somebody else signs in")
+    fake = FakeGoogle()
+    google_login.urllib.request.urlopen = fake
+    prompts = []
+    research._call = lambda prompt, *a, **k: prompts.append(prompt) or "report"
+    key = {"X-Provider": "groq", "X-Provider-Key": "gsk_" + "p" * 40}
+    browser = TestClient(api.app)
+
+    def page():
+        return browser.get("/api/session").json().get("page")
+
+    def ask(method, path, whose, **kw):
+        api._rate_limit_store.clear()
+        headers = {**kw.pop("headers", {}), **({"X-Argus-Page": whose} if whose else {})}
+        r = browser.request(method, path, headers=headers, **kw)
+        detail = r.json().get("detail")
+        return r.status_code, r.json().get("code") or (detail.get("code") if isinstance(detail, dict) else None)
+
+    nobody = page()
+    check("a visitor's page belongs to nobody", nobody, "none")
+    for who in ("pat", "quinn"):
+        approve(store, f"{who}@example.com")
+    sign_in(browser, fake, "g-pat", "pat@example.com", "Pat")
+    pat, token = page(), browser.cookies.get(api.SESSION_COOKIE)
+    check("a signed-in page has a mark of its own", bool(pat) and pat != nobody)
+    check("...the same on every read", page(), pat)
+    check("...that gives away neither the session nor what is stored",
+          pat in token or pat in accounts._hash(token), False)
+    check("a visitor's page is refused once somebody has signed in",
+          ask("GET", "/api/portfolio", nobody), (401, "session_changed"))
+
+    browser.delete("/api/session")
+    sign_in(browser, fake, "g-quinn", "quinn@example.com", "Quinn")
+    quinn = page()
+    api._rate_limit_store.clear()
+    browser.post("/api/positions", json={"ticker": "NVDA", "shares": 777, "avg_cost": 13})
+    check("the next person's page has another mark", quinn not in (pat, nobody))
+    for method, path, kw in (
+            ("GET", "/api/portfolio", {}), ("GET", "/api/positions", {}), ("GET", "/api/profile", {}),
+            ("GET", "/api/demo/NVDA", {}), ("DELETE", "/api/account", {}),
+            ("POST", "/api/positions", {"json": {"ticker": "OLDTAB", "shares": 1, "avg_cost": 1}}),
+            ("GET", "/api/byok/NVDA/report", {"headers": key}),
+            ("POST", "/api/byok/NVDA/synthesis", {"headers": key, "json": {"report": "r"}}),
+            ("POST", "/api/model-court/NVDA", {"headers": key})):
+        check(f"the first person's page is refused: {method} {path}",
+              ask(method, path, pat, **kw), (401, "session_changed"))
+    check("...before any AI was asked", prompts, [])
+    check("...and nothing was changed", sorted(browser.get("/api/positions").json()["positions"]),
+          ["NVDA"])
+    check("the page of the person signed in works", ask("GET", "/api/byok/NVDA/report", quinn, headers=key)[0], 200)
+    check("...and carries their own holding", len(prompts) == 1 and "777" in prompts[0])
+    check("a caller that is not a page is not asked", ask("GET", "/api/portfolio", None)[0], 200)
+    check("the old page may still ask who is signed in",
+          (ask("GET", "/api/session", pat)[0], page()), (200, quinn))
+    browser.delete("/api/session")
+    check("a page whose session is gone is told that instead",
+          ask("GET", "/api/portfolio", quinn), (401, "session_expired"))
+    check("...also where no session is needed", ask("GET", "/api/demo/NVDA", quinn),
+          (401, "session_expired"))
+    api._rate_limit_store.clear()
+    made = browser.post("/api/session", json={"key": "harness-only-secret"},
+                        headers={"X-Argus-Page": quinn}).json()
+    check("unlocking says whose page it is now", made.get("page"), page())
 
 
 def report():

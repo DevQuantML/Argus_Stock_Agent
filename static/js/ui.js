@@ -9,11 +9,11 @@
      2. Any string that originated from an LLM or from yfinance goes through
         textContent or renderMarkdown — never innerHTML with raw input. */
 
-import { renderMarkdown, escapeHtml } from './md.js?v=47';
-import { sparkline } from './chart.js?v=47';
-import * as prefs from './theme.js?v=47';
+import { renderMarkdown, escapeHtml } from './md.js?v=48';
+import { sparkline } from './chart.js?v=48';
+import * as prefs from './theme.js?v=48';
 import { HR_WELCOME_TITLE, HR_WELCOME_BODY, HR_FAREWELL_TITLE, HR_FAREWELL_BODY,
-         HR_FAREWELL_BUTTON } from './copy.js?v=47';
+         HR_FAREWELL_BUTTON } from './copy.js?v=48';
 
 export const $  = (id)  => document.getElementById(id);
 export const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -541,6 +541,12 @@ export function renderTabs(tabs, active, onPick, onClose) {
     x.onclick = (e) => { e.stopPropagation(); onClose && onClose(t.sym); };
     node.appendChild(x);
     node.onclick = () => onPick && onPick(t.sym);
+    node.setAttribute('aria-keyshortcuts', 'Delete');       // the cross needs a mouse
+    node.onkeydown = (e) => {
+      if (e.key !== 'Delete') return;
+      onClose && onClose(t.sym);
+      if (!node.isConnected) (host.lastElementChild || $('cmd')).focus();
+    };
     host.appendChild(node);
   }
 }
@@ -552,23 +558,24 @@ export function setStatus(text, kind = '') {
   n.className = kind;
 }
 
-export const out = () => $('out');
+/* #out shows one page at a time. Every tab and view draws in a page of its own,
+   so a run goes on writing in its page while another one is on screen. */
+export function showPage(page) { $('out').replaceChildren(page); }
 
-export function clearOut() {
-  const o = out();
-  if (o) o.innerHTML = '';
+/* Keeps new output in view, on the page being read. */
+export function follow(page) {
+  const box = page.parentElement;
+  if (box && box.id === 'out') box.scrollTop = box.scrollHeight;
 }
 
-export function writeLine(text, cls = '') {
-  const o = out();
-  if (!o) return null;
+export function writeLine(page, text, cls = '') {
   const n = el('div', cls, text);
-  o.appendChild(n);
-  o.scrollTop = o.scrollHeight;
+  page.appendChild(n);
+  follow(page);
   return n;
 }
 
-export function writeTitle(text) { return writeLine(text, 'r-title'); }
+export function writeTitle(page, text) { return writeLine(page, text, 'r-title'); }
 
 /* ── Typewriter ──────────────────────────────────────────────────────── */
 /* Reveals rendered markdown by walking text nodes, so tags stay intact and
@@ -599,7 +606,6 @@ export function typeHTML(container, html, done) {
   }
   if (!nodes.length) { finish(); return finish; }
 
-  const scroller = container.closest('#out') || container;
   const total = nodes.reduce((s, n) => s + n.full.length, 0);
   const delay = prefs.typeDelay();
   // Scale the chunk so even a long module finishes inside the cap.
@@ -610,7 +616,7 @@ export function typeHTML(container, html, done) {
 
   const revealAll = () => {
     for (const n of nodes) n.node.nodeValue = n.full;
-    scroller.scrollTop = scroller.scrollHeight;
+    follow(container);
   };
   const stop = () => {
     cancelled = true;
@@ -628,7 +634,7 @@ export function typeHTML(container, html, done) {
     const cur = nodes[i];
     ch = Math.min(cur.full.length, ch + CHUNK);
     cur.node.nodeValue = cur.full.slice(0, ch);
-    scroller.scrollTop = scroller.scrollHeight;
+    follow(container);
     if (ch >= cur.full.length) { i++; ch = 0; }
     if (i >= nodes.length) {
       document.removeEventListener('visibilitychange', onHide);
@@ -662,8 +668,10 @@ const META = {
 };
 
 export const pipeline = {
+  box: null,           // the list of the run in progress, on screen or not
+
   mount(container, locked = false) {
-    const box = el('div', 'pipe');
+    const box = this.box = el('div', 'pipe');
     box.id = 'pipe';
     for (const [key, label] of PIPE_STAGES) {
       const ai = PIPE_STAGES.findIndex(s => s[0] === key) >= 4;
@@ -678,7 +686,7 @@ export const pipeline = {
   },
 
   set(stage, status, meta) {
-    const row = $(`pl-${stage}`);
+    const row = this.box && this.box.querySelector(`#pl-${stage}`);
     if (!row) return;
     row.className = `pl ${status}`;
     const ic = row.querySelector('.ic');
@@ -1039,7 +1047,7 @@ export function renderVerdict(container, text) {
   box.append(body);
 
   container.appendChild(box);
-  container.scrollTop = container.scrollHeight;
+  follow(container);
 }
 
 /* ── Inspector ───────────────────────────────────────────────────────── */
@@ -1211,14 +1219,36 @@ function modal(innerHTML, { wide = true } = {}) {
   ov.appendChild(box);
   document.body.appendChild(ov);
 
-  const close = () => { document.removeEventListener('keydown', onKey, true); ov.remove(); };
+  // Left on the button behind the dialog, Enter would open a second one.
+  const before = document.activeElement;
+  box.tabIndex = -1;
+  box.focus();
+
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    ov.remove();
+    // On a touch screen this would open the on-screen keyboard over the result.
+    if (before && before.isConnected && !matchMedia('(pointer:coarse)').matches) before.focus();
+  };
   /* Escape and a click outside answer CANCEL where there is one. Closing alone
      would leave the caller waiting for an answer, and the page busy. */
   const dismiss = () => {
     const no = box.querySelector('[data-cancel]');
     if (no) no.click(); else close();
   };
+  const keepTabInside = (e) => {
+    const can = [...box.querySelectorAll('a[href],button,input,select,textarea')]
+      .filter(n => !n.disabled && n.offsetParent);
+    const at = can.indexOf(document.activeElement);
+    const next = e.shiftKey ? (at <= 0 ? can.length - 1 : null)
+                            : (at === can.length - 1 ? 0 : null);
+    if (next === null) return;
+    e.preventDefault();
+    can[next]?.focus();
+  };
   const onKey = (e) => {
+    if (ov !== [...document.querySelectorAll('.ov')].pop()) return;    // another is on top
+    if (e.key === 'Tab') keepTabInside(e);
     if (e.key !== 'Escape') return;
     e.stopPropagation();                 // must not also close the inspector
     dismiss();
@@ -1229,7 +1259,7 @@ function modal(innerHTML, { wide = true } = {}) {
   return { ov, box, close };
 }
 
-/* A paid dialog starts the keyboard on CANCEL, so typing on cannot spend. */
+/* Where a yes spends or deletes, the keyboard starts on CANCEL. */
 function focusCancel(box) {
   const no = box.querySelector('[data-cancel]');
   // :focus-visible ignores a focus set by script after a mouse click, so draw the ring here.
@@ -1308,7 +1338,16 @@ export function showCostModal(sym, provider,
 
     // The dollar column is the owner's concern. Showing "$0.21" to a guest who
     // is not paying reads as a charge about to be made to them.
-    const guestStrip = isGuest ? `
+    const stages = guest?.modules_total ?? MODULES.length;
+    const left = stages - (guest?.modules_used ?? 0);
+    const begun = isGuest && left < stages;
+    const guestStrip = begun ? `
+      <div class="gk-note">
+        <span class="gk-c">GUEST KEY</span>
+        <span class="gk-t">Your deep dive on <b>${escapeHtml(sym)}</b> has <b>${left} of ${stages}</b>
+        stages left. This runs them, at no charge to you. A stage that has already run is not
+        run again.</span>
+      </div>` : isGuest ? `
       <div class="gk-note">
         <span class="gk-c">GUEST KEY</span>
         <span class="gk-t">This runs your <b>single included deep dive</b> — the full
@@ -1337,7 +1376,7 @@ export function showCostModal(sym, provider,
     // change (#cf-total below). Groq's is a fixed $0.00 with nothing to
     // recalculate; Gemini has no fixed figure at all, per costLabel() above.
     const totalRow = isGuest
-      ? `<div class="cf-tot"><span class="l">YOUR ALLOWANCE</span><span class="v">1 of 1 deep dive</span></div>`
+      ? `<div class="cf-tot"><span class="l">YOUR ALLOWANCE</span><span class="v">${begun ? `${left} of ${stages} stages left` : '1 of 1 deep dive'}</span></div>`
       : provider === 'groq'
       ? `<div class="cf-tot"><span class="l">ESTIMATED TOTAL</span><span class="v">$0.00 · FREE</span></div>`
       : provider === 'gemini'
@@ -1360,7 +1399,7 @@ export function showCostModal(sym, provider,
       </div>
       <div class="mdl-f">
         <button class="btn-g" data-cancel type="button" style="padding:7px 14px">CANCEL</button>
-        <button class="btn" data-run type="button">${isGuest ? 'USE MY DEEP DIVE ▸' : 'RUN RESEARCH ▸'}</button>
+        <button class="btn" data-run type="button">${begun ? 'FINISH MY DEEP DIVE ▸' : isGuest ? 'USE MY DEEP DIVE ▸' : 'RUN RESEARCH ▸'}</button>
       </div>`);
 
     const totalEl = box.querySelector('#cf-total');
@@ -1554,9 +1593,13 @@ export function confirmAction(title, detail, confirmLabel = 'CONFIRM') {
     box.querySelector('[data-cancel]').onclick = () => done(false);
     box.querySelector('[data-close]').onclick  = () => done(false);
     box.querySelector('[data-ok]').onclick     = () => done(true);
-    box.querySelector('[data-ok]').focus();
+    focusCancel(box);
   });
 }
+
+export const confirmDelete = (sym) => confirmAction('DELETE HOLDING',
+  `This deletes your ${sym} position: shares, cost, buy date, stop, trim and note. `
+  + 'It cannot be undone.', 'DELETE');
 
 export function showDataModal(health, info) {
   const c = (health && health.checks) || {};
