@@ -209,7 +209,13 @@ def storage(accounts, store):
                         accounts.SCHEMA, re.S)
     check("the deletion check covers every customer table", len(tables) >= 5)
     token, _ = accounts.create_session(ann)
+    # Ann had a guest key before she had an account.
+    asked = next(r["email"] for r in store.list_access_requests() if r["email_norm"] == "ann@example.com")
+    keys = [store.create_guest_key(label)[0] for label in (asked, "bob@example.com")]
     accounts.delete_account(ann)
+    labels = {k["id"]: k["label"] for k in store.list_guest_keys()}
+    check("deleting an account takes the email off a guest key that person had",
+          [labels[i] for i in keys], ["someone (request removed)", "bob@example.com"])
     left = {}
     with store.txn() as run:
         for table in tables:
@@ -903,6 +909,7 @@ def privacy(api, accounts, store):
     """/privacy is read by people with no account, and by whoever checks this site for Google."""
     from fastapi.testclient import TestClient
     from tools import google_login
+    import tools.perplexity_research as research
     section("12. the privacy page")
     google_login.urllib.request.urlopen = fake = FakeGoogle()
     approve(store, "ruth@example.com")
@@ -939,25 +946,89 @@ def privacy(api, accounts, store):
                                for w in wording if w.strip() in text]), (True, []))
 
     def words(name):
-        """What a constant in copy.js says, as one text."""
-        found = re.search(rf"export const {name} =(.*?);\n", copy, re.S)
-        return "".join(re.findall(r"""'((?:[^'\\]|\\.)*)'""", found[1])).replace("\\'", "'") if found else ""
+        """What a constant in copy.js says, as one text, the lines it shares included."""
+        found = re.search(rf"\bconst {name} =(.*?);\n", copy, re.S)
+        parts = re.findall(r"""'((?:[^'\\]|\\.)*)'|\.\.\.([A-Z_]+)""", found[1]) if found else []
+        return "".join(words(shared) if shared else text for text, shared in parts).replace("\\'", "'")
 
     for name, sentence in (
             ("ACCOUNT_PRIVACY", "If you delete your account, your account number goes into the server's log and "
                                 "may reach the owner in a Telegram message, so that a restored backup does not "
                                 "bring you back."),
             ("ACCOUNT_PRIVACY", "Copies in database backups are deleted within about 40 days."),
-            ("VISITOR_PRIVACY", "nothing about you is saved in its database, except a request for access"),
-            ("VISITOR_PRIVACY", "The server's log keeps your internet address, the pages and tickers you open "
-                                "and any question you type for research"),
-            ("VISITOR_PRIVACY", "each verdict made with your own AI key")):
+            ("ACCOUNT_PRIVACY", f"a cookie that keeps you signed in for up to {accounts.SESSION_DAYS} days"),
+            ("ACCOUNT_PRIVACY", "your request is kept with your email, also while it waits for an answer"),
+            ("ACCOUNT_PRIVACY", "the ticker and your question go to the AI provider whose key you use"),
+            ("ACCOUNT_PRIVACY", "If you hold the ticker, your shares, average cost, stop, trim level, thesis and "
+                                "sector for it go too."),
+            ("ACCOUNT_PRIVACY", "If you only watch it, your note goes too."),
+            ("ACCOUNT_PRIVACY", "POLITICIAN TRADES also sends the list of tickers you hold."),
+            ("ACCOUNT_PRIVACY", "Model Court sends only the ticker and your question."),
+            ("ACCOUNT_PRIVACY", "Your name, email and profile are not sent."),
+            ("VISITOR_PRIVACY", "Unless you ask for access or unlock with a key, nothing about you is saved"),
+            ("VISITOR_PRIVACY", "keeps when you signed in, what you used the key for and when, and the research "
+                                "you ran"),
+            ("VISITOR_PRIVACY", f"sets a sign-in cookie, for up to {store.SESSION_DAYS} days"),
+            ("VISITOR_PRIVACY", "the ticker and your question go to the AI provider"),
+            ("VISITOR_PRIVACY", "each verdict made with your own AI key"),
+            *((name, sentence) for name in ("ACCOUNT_PRIVACY", "VISITOR_PRIVACY") for sentence in (
+                "If you use your own AI key, it is held in that browser tab, goes to this server with each "
+                "request to be passed to the provider, and is not saved.",
+                "The server's log keeps your internet address, the pages and tickers you open and any question "
+                "you type for research",
+                "It may also keep the type of browser you use.",
+                "This server looks up tickers at Yahoo Finance, without your name or internet address."))):
         check(f"{name} says: {sentence[:48]}...", sentence in words(name))
+
+    # What a customer's prompts hold, which the sentences above spell out.
+    api._rate_limit_store.clear()
+    ruth.post("/api/profile", json={"name": "RUTHNAME", "experience": "new", "risk": "aggressive",
+                                    "horizon": "over5y", "sectors": ["RUTHTASTE"]})
+    ruth.post("/api/positions", json={
+        "ticker": "HELD", "shares": 7171, "avg_cost": 7272, "stop_loss": 7373, "trim_at": 7474,
+        "buy_date": "2021-07-17", "thesis": "RUTHTHESIS", "sector": "RUTHSECTOR"})
+    ruth.post("/api/positions", json={"ticker": "ELSE", "shares": 8181, "avg_cost": 8282, "thesis": "OTHERTHESIS"})
+    ruth.post("/api/watchlist", json={"ticker": "SEEN", "note": "RUTHNOTE", "sector": "WATCHSECTOR"})
+    sent = []
+    research._call = lambda prompt, *a, **k: sent.append(prompt) or "stand-in reply"
+    keys = {"X-Provider": "groq", "X-Provider-Key": "gsk_" + "r" * 40,
+            "X-Perplexity-Key": "pplx-" + "r" * 40, "X-Gemini-Key": "AIza" + "r" * 35}
+    private = {"shares": "7171", "average cost": "7272", "stop": "7373", "trim level": "7474",
+               "thesis": "RUTHTHESIS", "sector": "RUTHSECTOR", "note": "RUTHNOTE", "question": "RUTHQUESTION",
+               "other tickers": "ELSE", "another holding": "8181", "its cost": "8282", "its thesis": "OTHERTHESIS",
+               "watched sector": "WATCHSECTOR", "buy date": "2021-07-17", "name": "RUTHNAME",
+               "tastes": "RUTHTASTE", "email": "ruth@example.com"}
+
+    def reached(method, path, **kw):
+        """Which of Ruth's own things a run put in front of an AI."""
+        sent.clear()
+        api._rate_limit_store.clear()
+        status = ruth.request(method, path, headers=keys, **kw).status_code
+        text = "\n".join(sent)
+        return status, bool(sent), {name for name, mark in private.items() if mark in text}
+
+    held = {"shares", "average cost", "stop", "trim level", "thesis", "sector"}
+    for stage, extra in (("report", {"question"}), ("context", set()), ("policy", {"other tickers"}),
+                         ("patterns", set())):
+        check(f"a ticker she holds, {stage}: what the AI gets",
+              reached("GET", f"/api/byok/HELD/{stage}?question=RUTHQUESTION"), (200, True, held | extra))
+    check("...and for the verdict", reached("POST", "/api/byok/HELD/synthesis", json={"report": "r"}),
+          (200, True, held))
+    check("a ticker she only watches: her note",
+          reached("GET", "/api/byok/SEEN/context"), (200, True, {"note"}))
+    check("Model Court gets the ticker and the question",
+          reached("POST", "/api/model-court/HELD?question=RUTHQUESTION"), (200, True, {"question"}))
     check("the old promise about backups is gone", "expire later" in copy, False)
 
     before, profile = views.split("export async function renderProfile")
     check("the first screen and PROFILE link to it",
           ['href="/privacy"' in before, "'/privacy'" in profile], [True, True])
+    # Both can sit over a run that was paid for, and leaving the page ends it.
+    check("...in a new tab, because leaving the page ends a run and forgets an AI key",
+          (re.findall(r'<a [^>]*href="/privacy"[^>]*>', before),
+           re.findall(r"\{ href: '/privacy'[^}]*\}", profile)),
+          (['<a class="ld-link" href="/privacy" target="_blank" rel="noopener">'],
+           ["{ href: '/privacy', target: '_blank', rel: 'noopener' }"]))
     check("a sign-in stopped by the database is told what is known, and no more",
           re.search(r"\bwaking: +'(.*)',", views)[1],
           "ARGUS could not reach its database just now. Please sign in again in a few minutes.")

@@ -258,7 +258,7 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
       <button id="ld-unlock" class="btn-g" type="button">I HAVE A KEY</button>
     </div>
     <p class="ld-disc" id="ld-disc"></p>
-    <a class="ld-link" href="/privacy">Privacy</a>`;
+    <a class="ld-link" href="/privacy" target="_blank" rel="noopener">Privacy</a>`;
 
   const panePrivacy = () => `
     <div class="gate-hd">ARGUS://YOUR DATA</div>
@@ -1399,13 +1399,14 @@ async function paintRequests(box) {
     del.type = 'button'; del.title = `Delete the request from ${r.email}`;
     del.onclick = async () => {
       const sure = await ui.confirmAction('DELETE REQUEST',
-        `Delete the request from ${r.email}? Only the request is removed. A guest key `
-        + 'or an account that exists already is not touched, and the address can ask again.',
+        `Delete the request from ${r.email}? A guest key made for it keeps working, but no `
+        + 'longer shows the email. An account is not touched, and the address can ask again.',
         'DELETE');
       if (!sure) return;
       try { await api.adminDeleteRequest(r.id); }
       catch (err) { ui.toast(err.message, 'error'); }
       await paintRequests(box);      // on a failure too: the list may be out of date
+      await paintKeys($('adm-keys'));
     };
     acts.appendChild(del);
     row.appendChild(acts);

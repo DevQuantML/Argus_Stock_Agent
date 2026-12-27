@@ -1157,7 +1157,8 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   Approving one mints no guest key (`guest_key: null`). It is sticky, so a later
   form post with the same email cannot turn it back into a key request.
 - **Deleting an account also deletes that person's access requests**, so coming
-  back needs a new approval.
+  back needs a new approval. Deleting a request, there or in the admin view, also
+  takes the email off the guest keys made for it (`accounts.REMOVED_LABEL`).
 - **A deletion is recorded outside the database**, in one log line and one Telegram
   message, because a restored backup brings the account back. The account number and
   the time only, never the name or email.

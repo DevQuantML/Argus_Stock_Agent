@@ -40,6 +40,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -1747,6 +1748,15 @@ def _check_privacy_page(client):
     check("it runs only this site's own script files",
           (bool(scripts), [a for a in scripts if not (a.get("src") or "").startswith("/static/js/")],
            [text for tag, text in page.said if tag == "script"]), (True, [], []))
+    script = (Path(__file__).resolve().parent.parent / "static" / "js" / "privacy.js").read_text(encoding="utf-8")
+    uses = sorted({a or b for a, b in re.findall(r"'(pv-[\w-]+)'|\$\('([^']+)'\)", script)})
+    ids = [a["id"] for _, a in page.tags if "id" in a]
+    check("the script that fills it in is on it, as a module",
+          [a.get("type") for a in scripts if (a.get("src") or "").split("?")[0] == "/static/js/privacy.js"],
+          ["module"])
+    check("...and every place it writes to is there",
+          (len(uses) > 3, [i for i in uses if i not in ids]), (True, []))
+    check("...and it leaves no place empty", [i for i in ids if i.startswith("pv-") and i not in uses], [])
     check("no script or style is written into it",
           [(tag, k) for tag, a in page.tags for k in a if tag == "style" or k == "style" or k.startswith("on")], [])
     check("it asks no other site for anything",
@@ -1764,6 +1774,13 @@ def _check_privacy_page(client):
         check("CONTACT_EMAIL is shown instead",
               ("owner@example.com" in (page.after("Contact") or ""), fallback in str(page.said)), (True, False))
         check("...as an address to press", "mailto:owner@example.com" in [a.get("href") for _, a in page.tags], True)
+        for planted in ("a@b.co?bcc=x@y.co", "a@b.co&bcc=x@y.co", "a@b.co,x@y.co"):
+            os.environ["CONTACT_EMAIL"] = planted
+            link = next((a["href"] for _, a in _Html(client.get("/privacy").text).tags
+                         if (a.get("href") or "").startswith("mailto:")), "")
+            check(f"CONTACT_EMAIL={planted!r} is one address in the link, not a second recipient",
+                  (link.count("mailto:"), [c for c in "?&,;#" if c in link], unquote(link)),
+                  (1, [], "mailto:" + planted))
         plain = [tag for tag, _ in page.tags]
         for planted in ('"><img src=x>', "'><script>alert(1)</script>", "</p><h2>Contact</h2>"):
             os.environ["CONTACT_EMAIL"] = planted

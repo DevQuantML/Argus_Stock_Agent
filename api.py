@@ -2711,8 +2711,8 @@ def api_admin_reopen(req_id: int):
 
 @app.delete("/api/admin/access-requests/{req_id}", dependencies=[Depends(require_owner)])
 def api_admin_delete_request(req_id: int):
-    """Remove a request for good. No key, account or session changes, and the
-    address can ask again."""
+    """Remove a request for good, and its email from the guest keys made for it.
+    Those keys, accounts and sessions keep working, and the address can ask again."""
     try:
         if not store.delete_access_request(req_id):
             return JSONResponse(status_code=404, content={"error": "no such request"})

@@ -7,11 +7,12 @@ import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, VISITOR_PRIVACY } from './co
 
 const $ = (id) => document.getElementById(id);
 
-$('pv-account').append(...ACCOUNT_PRIVACY.map((text) => {
-  const li = document.createElement('li');
-  li.textContent = text;
-  return li;
-}));
+for (const [id, lines] of [['pv-account', ACCOUNT_PRIVACY], ['pv-visitor', VISITOR_PRIVACY]]) {
+  $(id).append(...lines.map((text) => {
+    const li = document.createElement('li');
+    li.textContent = text;
+    return li;
+  }));
+}
 $('pv-request').textContent = PRIVACY_NOTE;
-$('pv-visitor').textContent = VISITOR_PRIVACY;
 $('pv-disc').textContent = DISCLAIMER;

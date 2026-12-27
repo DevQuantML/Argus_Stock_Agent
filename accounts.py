@@ -27,6 +27,10 @@ MAX_WATCH = 50
 RUNS_PER_TICKER = 20
 RUNS_TOTAL = 100
 
+# What the owner's key list shows for a guest key whose request was removed. Its
+# label was that person's email.
+REMOVED_LABEL = "someone (request removed)"
+
 # Marks a customer's session token, so the lookup goes to user_sessions. The
 # owner's tokens come from token_urlsafe(), which never produces a dot.
 _TOKEN_PREFIX = "u."
@@ -217,8 +221,10 @@ def delete_account(user_id: str) -> bool:
         rows, _ = run("SELECT email, email_norm FROM users WHERE id = ?", (user_id,))
         if not rows:
             return False
-        run("DELETE FROM access_requests WHERE email_norm IN (?,?)",
-            (rows[0]["email_norm"], rows[0]["email"].strip().lower()))
+        emails = rows[0]["email_norm"], rows[0]["email"].strip().lower()
+        run("UPDATE guest_keys SET label = ? WHERE label IN "
+            "(SELECT email FROM access_requests WHERE email_norm IN (?,?))", (REMOVED_LABEL, *emails))
+        run("DELETE FROM access_requests WHERE email_norm IN (?,?)", emails)
         _, gone = run("DELETE FROM users WHERE id = ?", (user_id,))
     return gone > 0
 
