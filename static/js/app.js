@@ -2027,8 +2027,13 @@ function wire() {
     if (state.cancelType) state.cancelType();
     if (!state.run) return;
     state.run.cancelled = true;
-    state.run.controller.abort();
     $('btn-stop').classList.add('hidden');
+    // The server counted this stage when it began, and never gives it twice.
+    if (tier() === 'guest' || tier() === 'hr') {
+      ui.toast('Stopping after this stage. It already counts, so you get its result.', 'info', 6000);
+      return;
+    }
+    state.run.controller.abort();
     ui.toast('Stopping — remaining stages will be skipped. A call already in flight still completes on the server.', 'info', 6000);
   };
 

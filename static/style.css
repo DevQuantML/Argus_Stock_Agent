@@ -730,6 +730,10 @@ input::placeholder{color:var(--txt-muted);opacity:.7;}
   #col1 .col-close{display:inline-block;}
   #col1.open ~ #scrim{display:block;}
 }
+/* Between the wrapped header and this, the status dots ran into the tabs. DATA has the same. */
+@media(max-width:940px){
+  #hdr-status{display:none;}
+}
 @media(max-width:560px){
   .brand-v,.hdr-key{display:none;}
   .qgrid{grid-template-columns:1fr;}
