@@ -157,6 +157,12 @@ def script(*args, tools=None, override="", **env):
     return run.returncode, out
 
 
+def own_folder():
+    """A new folder for a backup that should succeed. Names go down to the second, and the
+    script refuses a name that is taken, so two quick runs cannot share a folder."""
+    return tempfile.mkdtemp(dir=BOX)
+
+
 def signals():
     """The signals since the last time this was asked."""
     seen = SIGNALS[:]
@@ -285,8 +291,9 @@ def main():
     check("...with nothing readable in it", (EMAIL.encode() in blob, b"PGDMP" in blob), (False, False))
     check("the live database is not changed", contents(FROM), before)
 
-    code, _ = script("backup", BACKUP_DIR=str(STORED), HEALTHCHECK_URL="")
-    check("the signal address is optional", (code, signals(), len(list(STORED.iterdir()))), (0, [], 2))
+    unwatched = own_folder()
+    code, _ = script("backup", BACKUP_DIR=unwatched, HEALTHCHECK_URL="")
+    check("the signal address is optional", (code, signals(), len(os.listdir(unwatched))), (0, [], 1))
 
     # ── Rehearsing a file ──
     code, out = script("rehearse", str(good))
@@ -489,12 +496,12 @@ def main():
 
     # ── What reaches the tools ──
     seen.write_text("")
-    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=str(STORED),
+    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=own_folder(),
                      tools={"gpg": 'printf "%s\\n" "$@" >>"$SEEN"; env >>"$SEEN"; real "$@"'})
     check("the passphrase is on no command line and in no tool's environment",
           (code, "--symmetric" in seen.read_text(), "PLANTED" in seen.read_text()), (0, True, False))
     seen.write_text("")
-    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=str(STORED), override=limits)
+    code, _ = script("backup", SEEN=str(seen), BACKUP_DIR=own_folder(), override=limits)
     seconds = [int(n) for n in seen.read_text().split()]
     seconds += [int(n) for n in re.findall(r"pg_ctl [^|]*?--timeout=(\d+)", Path(SCRIPT).read_text(encoding="utf-8"))]
     check("all time limits of a night together stay under the job's 10 minutes",
