@@ -393,6 +393,55 @@ def main():
     check("so does an id no database can hold", store.delete_access_request(2 ** 70), False)
     check("the same address can ask again",
           store.create_access_request("a@example.com", "a@example.com", ""), ("ok", True))
+
+    section("access requests — deleting one takes the email off the keys made for it")
+    store.create_access_request("Named.Person@example.com", "named.person@example.com", "hello")
+    req_id = next(r["id"] for r in store.list_access_requests()
+                  if r["email_norm"] == "named.person@example.com")
+    made = [store.create_guest_key("Named.Person@example.com") for _ in range(2)]
+    other_id = store.create_guest_key("other.person@example.com")[0]
+    token, _ = store.create_session("guest", made[0][0], expires_at=made[0][2])
+    store.consume_guest_unit(made[0][0], "AAPL", "report")
+
+    def listed():
+        return {k["id"]: k for k in store.list_guest_keys()}
+
+    def holding(email):
+        """Every table with this address anywhere in it."""
+        tables = [r["table_name"] for r in store._rows(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()")]
+        return sorted(t for t in tables if store._rows(
+            f"SELECT 1 FROM {t} AS row_ WHERE LOWER(row_::text) LIKE %s LIMIT 1", (f"%{email}%",)))
+
+    before = listed()
+    ours = [key[0] for key in made]
+    check("until then both keys show it (control)",
+          ([before[i]["label"] for i in ours], holding("named.person@example.com")),
+          (["Named.Person@example.com"] * 2, ["access_requests", "guest_keys"]))
+    store._exec("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+    store._exec("CREATE TRIGGER refuse BEFORE DELETE ON access_requests FOR EACH ROW EXECUTE FUNCTION refuse()")
+    try:
+        store.delete_access_request(req_id)
+        refused = False
+    except psycopg2.Error:
+        refused = True
+    finally:
+        store._exec("DROP FUNCTION refuse() CASCADE")
+    check("a request that could not be deleted leaves its keys as they were",
+          (refused, store.get_access_request(req_id) is not None, listed()), (True, True, before))
+    check("the request is deleted", store.delete_access_request(req_id), True)
+    after = listed()
+    check("the key list shows a neutral text instead", [after[i]["label"] for i in ours],
+          ["someone (request removed)"] * 2)
+    check("...and the address is in no table any more", holding("named.person@example.com"), [])
+    check("nothing else about any key changed",
+          after, {i: {**k, "label": after[i]["label"] if i in ours else k["label"]} for i, k in before.items()})
+    check("another person's key keeps its name", after[other_id]["label"], "other.person@example.com")
+    check("the key in use still works, with its limits",
+          (store.session_info(token) is not None, store.consume_guest_unit(ours[0], "AAPL", "report"),
+           store.consume_guest_unit(ours[0], "MSFT", "context")), (True, "used", "other_ticker"))
+    check("...and the unused one is still alive", store.guest_key_for(made[1][1])["dead"], None)
     real_pending = store._MAX_PENDING
     try:
         store._exec("DELETE FROM access_requests")

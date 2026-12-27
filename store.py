@@ -1237,9 +1237,12 @@ def reopen_access_request(req_id: int) -> bool:
 
 
 def delete_access_request(req_id: int) -> bool:
-    """Remove a request whatever its status; False when there was none."""
+    """Remove a request whatever its status, and its email from the label of any
+    guest key made for it. The keys keep working. False when there was none."""
     try:
         with _lock, _connect() as c:
+            c.execute("UPDATE guest_keys SET label = ? WHERE label = "
+                      "(SELECT email FROM access_requests WHERE id = ?)", (accounts.REMOVED_LABEL, req_id))
             return c.execute("DELETE FROM access_requests WHERE id = ?", (req_id,)).rowcount > 0
     except OverflowError:       # too large for any row to have it
         return False

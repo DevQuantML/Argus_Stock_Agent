@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Privacy · ARGUS://TERMINAL</title>
+<meta name="description" content="What ARGUS keeps about the people who use it, and how to have it removed."/>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23060810'/%3E%3Cpath d='M6 23 L16 7 L26 23' stroke='%23E8900A' stroke-width='2.5' fill='none' stroke-linejoin='round'/%3E%3Cpath d='M11 19 h10' stroke='%23E8900A' stroke-width='2.5'/%3E%3C/svg%3E"/>
+<script src="/static/js/theme-boot.js?v=49"></script>
+<link rel="stylesheet" href="/static/style.css?v=49"/>
+</head>
+<!-- The wording is in js/copy.js, and js/privacy.js puts it here. The server
+     fills in the contact line: see serve_privacy() in api.py. -->
+<body class="doc">
+
+<header class="doc-hd">
+  <span class="brand">ARGUS://TERMINAL</span>
+  <a class="btn" href="/">◂ BACK TO THE TERMINAL</a>
+</header>
+
+<main>
+  <h1>PRIVACY</h1>
+  <noscript><p>This page needs JavaScript to show its text.</p></noscript>
+
+  <h2>If you sign in with Google</h2>
+  <ul id="pv-account"></ul>
+
+  <h2>If you ask the owner for a key</h2>
+  <p id="pv-request"></p>
+
+  <h2>If you only look around</h2>
+  <ul id="pv-visitor"></ul>
+
+  <h2>Contact</h2>
+  <p><!--CONTACT--></p>
+
+  <footer id="pv-disc"></footer>
+</main>
+
+<script type="module" src="/static/js/privacy.js?v=49"></script>
+</body>
+</html>

@@ -188,6 +188,7 @@ inspector drawer. Command-driven with click fallbacks on every action.
 
 ```
 index.html            boot overlay + terminal shell
+privacy.html          /privacy: headings only, filled in by js/privacy.js from copy.js
 js/theme-boot.js      accent/tempo/CRT before first paint (plain, blocking)
 js/theme.js           preference store + typing tempo
 js/app.js             boot, state, command parser, staged pipeline
@@ -196,6 +197,7 @@ js/chart.js           SVG price chart + sparklines
 js/md.js              XSS-safe markdown
 js/api.js             fetch layer, tiered auth state, error normalisation
 js/copy.js            disclaimer / privacy / freshness — defined once, imported everywhere
+js/privacy.js         puts copy.js's wording on /privacy
 js/tour.js            five-step coach-mark orientation (no imports, no network)
 ```
 
@@ -203,9 +205,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
   `script-src 'self'` and there must be zero external network requests. The
   source design pulled JetBrains Mono from Google Fonts; that is replaced by a
   system mono stack (`--mono`) because `font-src 'self'` blocks it.
-- **CSP is path-aware** (`api.py`): pages and `/static/*` get a same-origin
-  policy, API routes keep `default-src 'none'`. Inline `<script>` is blocked,
-  which is why `theme-boot.js` is an external blocking script.
+- **CSP is path-aware** (`api.py`): pages (`/`, `/privacy`) and `/static/*` get a
+  same-origin policy, API routes keep `default-src 'none'`. Inline `<script>` is
+  blocked, which is why `theme-boot.js` is an external blocking script.
 - **All colour goes through CSS custom properties.** `--accent` and its
   derivatives are swapped by `[data-accent]` on `<html>`. Never hardcode a
   colour in a component rule or an SVG presentation attribute — SVG attributes
@@ -230,9 +232,9 @@ js/tour.js            five-step coach-mark orientation (no imports, no network)
 - **Init steps are individually try/caught** in `app.js`. A single missing
   alias in `wire()` once silently killed the whole command line while every
   panel still looked healthy — failures now toast loudly.
-- Bump the `?v=` on `style.css`, `index.html` and **every** sub-module import
-  — `app.js`, `ui.js` and `views.js` each carry their own — together whenever
-  frontend files change. `grep -rn '?v=' static/` must show exactly one number,
+- Bump the `?v=` on `style.css`, `index.html`, `privacy.html` and **every**
+  sub-module import — `app.js`, `ui.js`, `views.js` and `privacy.js` each carry
+  their own — together whenever frontend files change. `grep -rn '?v=' static/` must show exactly one number,
   and `verify_consistency.py` fails the build if it does not. This is not
   housekeeping: two versions means two module instances and two `auth` objects,
   which shipped once already (see the gotcha below).
@@ -1155,7 +1157,8 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   Approving one mints no guest key (`guest_key: null`). It is sticky, so a later
   form post with the same email cannot turn it back into a key request.
 - **Deleting an account also deletes that person's access requests**, so coming
-  back needs a new approval.
+  back needs a new approval. Deleting a request, there or in the admin view, also
+  takes the email off the guest keys made for it (`accounts.REMOVED_LABEL`).
 - **A deletion is recorded outside the database**, in one log line and one Telegram
   message, because a restored backup brings the account back. The account number and
   the time only, never the name or email.
@@ -1178,8 +1181,13 @@ all set. Owner steps: `docs/ACCOUNTS.md`. Design and reasons:
   browser's sign-in has changed since, the server refuses with `401 session_changed`
   before the route runs, and the page starts again. Tabs also tell each other. A new
   `fetch` must go through `request()` in `api.js`, or it skips this.
-- **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers.** Storing
-  or sending anything new about them means changing it in the same commit.
+- **`ACCOUNT_PRIVACY` in `static/js/copy.js` is a promise to customers**, and
+  `VISITOR_PRIVACY` is one to everybody else. Storing, logging or sending anything
+  new about them means changing it in the same commit. So does keeping backups for
+  more than about 40 days.
+- **`GET /privacy` shows both to anyone**, so that it can be given to Google or a
+  payment company. It must not read the database: it has to open when that is away.
+  The server writes one thing into it, `CONTACT_EMAIL`, escaped.
 - **Failed sign-ins are counted twice:** 10 per visitor and 100 per socket
   address in 15 minutes. Behind a proxy every visitor shares one socket address,
   so the old single count of 10 let one stranger lock everyone out. The shared

@@ -32,6 +32,7 @@ Hardening applied:
 
 import hashlib
 import hmac
+import html
 import ipaddress
 import logging
 import os
@@ -43,7 +44,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 # Load .env before anything else
 try:
@@ -418,7 +419,7 @@ async def add_security_headers(request: Request, call_next):
     if _is_https(request):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
-    is_page = path == "/" or path.startswith("/static/")
+    is_page = path in ("/", "/privacy") or path.startswith("/static/")
     response.headers["Content-Security-Policy"] = _PAGE_CSP if is_page else _API_CSP
     return response
 
@@ -1236,6 +1237,17 @@ def serve_frontend():
     if not html_file.exists():
         return HTMLResponse("<h1>Frontend not found — run build first.</h1>", status_code=404)
     return HTMLResponse(html_file.read_text(encoding="utf-8"))
+
+
+@app.get("/privacy", response_class=HTMLResponse, include_in_schema=False)
+def serve_privacy():
+    """What ARGUS keeps about people. Reads no database, so that the page is there
+    when the database is not."""
+    email = os.getenv("CONTACT_EMAIL", "").strip()
+    contact = (f'Write to <a href="mailto:{quote(email, safe="@")}">{html.escape(email)}</a>.' if email
+               else "Write to the person who gave you the address of this site.")
+    page = (_STATIC_DIR / "privacy.html").read_text(encoding="utf-8")
+    return HTMLResponse(page.replace("<!--CONTACT-->", contact))
 
 
 # /v2 — the landing-page frontend was removed (see git history for static/v2/).
@@ -2699,8 +2711,8 @@ def api_admin_reopen(req_id: int):
 
 @app.delete("/api/admin/access-requests/{req_id}", dependencies=[Depends(require_owner)])
 def api_admin_delete_request(req_id: int):
-    """Remove a request for good. No key, account or session changes, and the
-    address can ask again."""
+    """Remove a request for good, and its email from the guest keys made for it.
+    Those keys, accounts and sessions keep working, and the address can ask again."""
     try:
         if not store.delete_access_request(req_id):
             return JSONResponse(status_code=404, content={"error": "no such request"})

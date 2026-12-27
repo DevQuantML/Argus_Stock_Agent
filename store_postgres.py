@@ -1249,9 +1249,12 @@ def reopen_access_request(req_id: int) -> bool:
 
 
 def delete_access_request(req_id: int) -> bool:
-    """Remove a request whatever its status; False when there was none."""
+    """Remove a request whatever its status, and its email from the label of any
+    guest key made for it. The keys keep working. False when there was none."""
     with _txn() as conn:
         with conn.cursor() as cur:
+            cur.execute("UPDATE guest_keys SET label = %s WHERE label = "
+                        "(SELECT email FROM access_requests WHERE id = %s)", (accounts.REMOVED_LABEL, req_id))
             cur.execute("DELETE FROM access_requests WHERE id = %s", (req_id,))
             return cur.rowcount > 0
 

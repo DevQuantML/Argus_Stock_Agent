@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=48';
-import { renderMarkdown, escapeHtml } from './md.js?v=48';
-import * as ui from './ui.js?v=48';
-import * as prefs from './theme.js?v=48';
-import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=48';
+import * as api from './api.js?v=49';
+import { renderMarkdown, escapeHtml } from './md.js?v=49';
+import * as ui from './ui.js?v=49';
+import * as prefs from './theme.js?v=49';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=49';
 
 const $ = ui.$;
 const el = ui.el;
@@ -202,7 +202,7 @@ export const SIGNIN_NOTES = {
   suspended:   'This account has been suspended. Contact the owner if that looks wrong.',
   cancelled:   'Sign-in was cancelled. Nothing was changed.',
   failed:      'Google sign-in did not go through. Please try again.',
-  waking:      'ARGUS was asleep and is starting up. This can take a few minutes — then sign in again.',
+  waking:      'ARGUS could not reach its database just now. Please sign in again in a few minutes.',
   busy:        'Too many sign-in attempts from this connection. Wait five minutes and try again.',
   closed:      'New accounts are full at the moment. The free tools below still work.',
   unavailable: 'Google sign-in is not set up on this server.',
@@ -257,7 +257,8 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
       <button id="ld-byok" class="btn-g" type="button">BRING YOUR OWN KEY</button>
       <button id="ld-unlock" class="btn-g" type="button">I HAVE A KEY</button>
     </div>
-    <p class="ld-disc" id="ld-disc"></p>`;
+    <p class="ld-disc" id="ld-disc"></p>
+    <a class="ld-link" href="/privacy" target="_blank" rel="noopener">Privacy</a>`;
 
   const panePrivacy = () => `
     <div class="gate-hd">ARGUS://YOUR DATA</div>
@@ -1101,6 +1102,13 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
   };
   host.appendChild(out);
 
+  // A new tab, because leaving this page ends a run and forgets a customer's AI key.
+  const privacy = el('a', 'ld-link', 'Privacy');
+  Object.assign(privacy, { href: '/privacy', target: '_blank', rel: 'noopener' });
+  const line = el('p');
+  line.append(privacy);
+  host.appendChild(line);
+
   if (tier === 'user') renderAccount(host);
   if (tier === 'owner') await renderAdmin(host);
 }
@@ -1391,13 +1399,14 @@ async function paintRequests(box) {
     del.type = 'button'; del.title = `Delete the request from ${r.email}`;
     del.onclick = async () => {
       const sure = await ui.confirmAction('DELETE REQUEST',
-        `Delete the request from ${r.email}? Only the request is removed. A guest key `
-        + 'or an account that exists already is not touched, and the address can ask again.',
+        `Delete the request from ${r.email}? A guest key made for it keeps working, but no `
+        + 'longer shows the email. An account is not touched, and the address can ask again.',
         'DELETE');
       if (!sure) return;
       try { await api.adminDeleteRequest(r.id); }
       catch (err) { ui.toast(err.message, 'error'); }
       await paintRequests(box);      // on a failure too: the list may be out of date
+      await paintKeys($('adm-keys'));
     };
     acts.appendChild(del);
     row.appendChild(acts);
