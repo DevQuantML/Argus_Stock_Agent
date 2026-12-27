@@ -3,11 +3,11 @@
 /* copy.js — the standing disclosures, defined once.
 
    These strings appear in several places each: the landing, the welcome
-   block, the guest banner, and under every piece of AI-generated research.
-   Written inline at each site they drift — one placement gets softened, another
-   gets edited for length, and the wording that a reader relies on stops being
-   the wording that was agreed. There is exactly one definition of each, and
-   every renderer imports it.
+   block, the guest banner, /privacy, and under every piece of AI-generated
+   research. Written inline at each site they drift — one placement gets
+   softened, another gets edited for length, and the wording that a reader
+   relies on stops being the wording that was agreed. There is exactly one
+   definition of each, and every renderer imports it.
 
    All are rendered with textContent, never innerHTML. */
 
@@ -29,8 +29,8 @@ export const PRIVACY_NOTE =
   + 'and may also reach the owner as a Telegram message. They are never sold, and '
   + 'no automated email is ever sent. To have your request removed, write to the owner.';
 
-/* What signing in means for a customer's data. Shown before they sign in and
-   again under PROFILE. If a new kind of data is stored, or sent anywhere new,
+/* What signing in means for a customer's data. Shown before they sign in, under
+   PROFILE and on /privacy. If a new kind of data is stored, or sent anywhere new,
    it has to be added here. */
 export const ACCOUNT_PRIVACY = [
   'Google tells this site your name, email address and an account ID. It does not '
@@ -39,16 +39,26 @@ export const ACCOUNT_PRIVACY = [
   + 'database, separate from everyone else\'s. No screen shows them to anyone but '
   + 'you. Whoever runs the server could still read the database directly.',
   'The owner sees your name, email and when you last signed in, and may get your '
-  + 'email in a Telegram message when you first ask for access.',
+  + 'email in a Telegram message when you first ask for access. If you delete your '
+  + 'account, your account number goes into the server\'s log and may reach the owner '
+  + 'in a Telegram message, so that a restored backup does not bring you back.',
   'When you run AI research, the ticker, your question and your holdings and '
   + 'watchlist are sent to the AI provider whose key you use. Your key is held in '
   + 'this browser tab, goes to this server with each request to be passed to the '
   + 'provider, and is not saved.',
   'DELETE MY ACCOUNT, under PROFILE, erases your account\'s data from the database '
-  + 'straight away. Copies in database backups expire later. It does not erase '
-  + 'Telegram messages already sent, or the server\'s request log, which can '
-  + 'contain a question you typed for research.',
+  + 'straight away. Copies in database backups are deleted within about 40 days. It '
+  + 'does not erase Telegram messages already sent, or the server\'s request log, '
+  + 'which can contain a question you typed for research.',
 ];
+
+/* The same for somebody who never signs in. Shown on /privacy. */
+export const VISITOR_PRIVACY =
+  'If you use ARGUS without signing in, nothing about you is saved in its database, '
+  + 'except a request for access and the research you run after unlocking with a key. '
+  + 'The server\'s log keeps your internet address, the pages and tickers you open and '
+  + 'any question you type for research, as most websites do. Your browser keeps your '
+  + 'settings, and each verdict made with your own AI key, on your own device.';
 
 /* What the numbers on screen actually are. Surfaced on the landing, in the
    guest welcome, and in the data modal. */

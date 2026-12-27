@@ -5,15 +5,15 @@
    Version query on each import so a redeploy can never pair a fresh app.js
    with a stale cached sub-module. Bump together with the ?v= in index.html. */
 
-import * as api from './api.js?v=48';
-import { drawChart, makeResponsive } from './chart.js?v=48';
-import { renderMarkdown, escapeHtml } from './md.js?v=48';
-import * as prefs from './theme.js?v=48';
-import * as ui from './ui.js?v=48';
-import * as views from './views.js?v=48';
-import * as tour from './tour.js?v=48';
+import * as api from './api.js?v=49';
+import { drawChart, makeResponsive } from './chart.js?v=49';
+import { renderMarkdown, escapeHtml } from './md.js?v=49';
+import * as prefs from './theme.js?v=49';
+import * as ui from './ui.js?v=49';
+import * as views from './views.js?v=49';
+import * as tour from './tour.js?v=49';
 import { DISCLAIMER, FRESHNESS_NOTE, guestAllowanceLine, hrAllowanceLine,
-         hrRunToast } from './copy.js?v=48';
+         hrRunToast } from './copy.js?v=49';
 
 const $  = ui.$;
 const $$ = ui.$$;

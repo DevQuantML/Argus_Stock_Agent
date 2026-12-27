@@ -4,11 +4,11 @@
    portfolio overview, profile. Kept out of ui.js so that file stays about the
    terminal chrome. */
 
-import * as api from './api.js?v=48';
-import { renderMarkdown, escapeHtml } from './md.js?v=48';
-import * as ui from './ui.js?v=48';
-import * as prefs from './theme.js?v=48';
-import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=48';
+import * as api from './api.js?v=49';
+import { renderMarkdown, escapeHtml } from './md.js?v=49';
+import * as ui from './ui.js?v=49';
+import * as prefs from './theme.js?v=49';
+import { ACCOUNT_PRIVACY, DISCLAIMER, PRIVACY_NOTE, FRESHNESS_NOTE, guestAllowanceLine } from './copy.js?v=49';
 
 const $ = ui.$;
 const el = ui.el;
@@ -202,7 +202,7 @@ export const SIGNIN_NOTES = {
   suspended:   'This account has been suspended. Contact the owner if that looks wrong.',
   cancelled:   'Sign-in was cancelled. Nothing was changed.',
   failed:      'Google sign-in did not go through. Please try again.',
-  waking:      'ARGUS was asleep and is starting up. This can take a few minutes — then sign in again.',
+  waking:      'ARGUS could not reach its database just now. Please sign in again in a few minutes.',
   busy:        'Too many sign-in attempts from this connection. Wait five minutes and try again.',
   closed:      'New accounts are full at the moment. The free tools below still work.',
   unavailable: 'Google sign-in is not set up on this server.',
@@ -257,7 +257,8 @@ export function showLanding({ mode = 'landing', notice = '', onUnlocked, onVisit
       <button id="ld-byok" class="btn-g" type="button">BRING YOUR OWN KEY</button>
       <button id="ld-unlock" class="btn-g" type="button">I HAVE A KEY</button>
     </div>
-    <p class="ld-disc" id="ld-disc"></p>`;
+    <p class="ld-disc" id="ld-disc"></p>
+    <a class="ld-link" href="/privacy">Privacy</a>`;
 
   const panePrivacy = () => `
     <div class="gate-hd">ARGUS://YOUR DATA</div>
@@ -1100,6 +1101,13 @@ export async function renderProfile(host, { onChanged, tier = 'owner' } = {}) {
     onChanged && onChanged();
   };
   host.appendChild(out);
+
+  // A new tab, because leaving this page ends a run and forgets a customer's AI key.
+  const privacy = el('a', 'ld-link', 'Privacy');
+  Object.assign(privacy, { href: '/privacy', target: '_blank', rel: 'noopener' });
+  const line = el('p');
+  line.append(privacy);
+  host.appendChild(line);
 
   if (tier === 'user') renderAccount(host);
   if (tier === 'owner') await renderAdmin(host);

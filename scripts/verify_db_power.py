@@ -814,8 +814,9 @@ else:
 
     check("a signed-out visitor's pages work",
           [people["visitor"].get(p).status_code
-           for p in ("/", "/health", "/api/session", "/api/meta", "/api/brent", "/api/demo/AAPL",
-                     "/api/history/AAPL", "/api/news/AAPL", "/api/earnings/AAPL")], [200] * 9)
+           for p in ("/", "/privacy", "/health", "/api/session", "/api/meta", "/api/brent",
+                     "/api/demo/AAPL", "/api/history/AAPL", "/api/news/AAPL",
+                     "/api/earnings/AAPL")], [200] * 10)
     check("...and they read as signed out",
           people["visitor"].get("/api/session").json()["authenticated"], False)
 

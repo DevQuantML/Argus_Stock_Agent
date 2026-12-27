@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 # load_dotenv() refills a missing name from .env but leaves a present one alone.
 for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
               "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALLOW_BYOK_VISITORS",
-              "ACCOUNTS_OPEN", "DB_AUTOSLEEP", "DB_LAZY_START"):
+              "ACCOUNTS_OPEN", "CONTACT_EMAIL", "DB_AUTOSLEEP", "DB_LAZY_START"):
     os.environ[_name] = ""
 os.environ["ARGUS_DB"] = str(Path(tempfile.mkdtemp(prefix="argus-accounts-")) / "a.db")
 os.environ["TRUST_PROXY"] = "0"
@@ -79,6 +79,7 @@ def main():
     unstorable(api, store)
     limits(api, store)
     pages(api, accounts, store)
+    privacy(api, accounts, store)
 
 
 def approve(store, email):
@@ -896,6 +897,70 @@ def pages(api, accounts, store):
     made = browser.post("/api/session", json={"key": "harness-only-secret"},
                         headers={"X-Argus-Page": quinn}).json()
     check("unlocking says whose page it is now", made.get("page"), page())
+
+
+def privacy(api, accounts, store):
+    """/privacy is read by people with no account, and by whoever checks this site for Google."""
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("12. the privacy page")
+    google_login.urllib.request.urlopen = fake = FakeGoogle()
+    approve(store, "ruth@example.com")
+    visitor, ruth = TestClient(api.app), TestClient(api.app)
+    sign_in(ruth, fake, "g-ruth", "ruth@example.com", "Ruth")
+
+    def gone(*args, **kwargs):
+        raise api.DatabaseUnavailable()
+
+    check("a signed-out visitor can read it", visitor.get("/privacy").status_code, 200)
+    real = store.txn, store._connect
+    store.txn = store._connect = gone
+    try:
+        check("the database really is away", ruth.get("/api/positions").status_code, 503)
+        check("...and everybody can still read it",
+              [who.get("/privacy").status_code for who in (visitor, ruth)], [200, 200])
+    finally:
+        store.txn, store._connect = real
+
+    static = ROOT / "static"
+    files = {p.relative_to(static).as_posix(): p.read_text(encoding="utf-8")
+             for p in static.rglob("*") if p.suffix in (".html", ".js")}
+    copy, views = files["js/copy.js"], files["js/views.js"]
+    script = files.get("js/privacy.js", "")
+    for name in ("ACCOUNT_PRIVACY", "PRIVACY_NOTE", "VISITOR_PRIVACY", "DISCLAIMER"):
+        check(f"{name} is defined once",
+              [f for f, text in files.items() for _ in re.findall(rf"\bconst {name}\b", text)],
+              ["js/copy.js"])
+        check(f"...and {name} is on the page", len(re.findall(rf"\b{name}\b", script)), 2)   # imported, used
+    check("the page writes text, never markup", "innerHTML" in script or "insertAdjacent" in script, False)
+    wording = re.findall(r"""'((?:[^'\\]|\\.){30,})'""", copy)
+    check("no sentence of copy.js is written a second time",
+          (len(wording) > 20, [(f, w) for f, text in files.items() if f != "js/copy.js"
+                               for w in wording if w.strip() in text]), (True, []))
+
+    def words(name):
+        """What a constant in copy.js says, as one text."""
+        found = re.search(rf"export const {name} =(.*?);\n", copy, re.S)
+        return "".join(re.findall(r"""'((?:[^'\\]|\\.)*)'""", found[1])).replace("\\'", "'") if found else ""
+
+    for name, sentence in (
+            ("ACCOUNT_PRIVACY", "If you delete your account, your account number goes into the server's log and "
+                                "may reach the owner in a Telegram message, so that a restored backup does not "
+                                "bring you back."),
+            ("ACCOUNT_PRIVACY", "Copies in database backups are deleted within about 40 days."),
+            ("VISITOR_PRIVACY", "nothing about you is saved in its database, except a request for access"),
+            ("VISITOR_PRIVACY", "The server's log keeps your internet address, the pages and tickers you open "
+                                "and any question you type for research"),
+            ("VISITOR_PRIVACY", "each verdict made with your own AI key")):
+        check(f"{name} says: {sentence[:48]}...", sentence in words(name))
+    check("the old promise about backups is gone", "expire later" in copy, False)
+
+    before, profile = views.split("export async function renderProfile")
+    check("the first screen and PROFILE link to it",
+          ['href="/privacy"' in before, "'/privacy'" in profile], [True, True])
+    check("a sign-in stopped by the database is told what is known, and no more",
+          re.search(r"\bwaking: +'(.*)',", views)[1],
+          "ARGUS could not reach its database just now. Please sign in again in a few minutes.")
 
 
 def report():
