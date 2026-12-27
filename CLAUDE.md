@@ -72,9 +72,12 @@ tools/setup_wizard.py         guided .env key setup — python main.py setup
 static/                       frontend — index.html, style.css, js/*.js (ES modules)
 scripts/verify_*.py           free harnesses — run before any PR
 scripts/copy_database.py      copies one ARGUS Postgres into another, empty one: all or nothing
+ops/backup/                   the nightly backup image: argus-backup.sh and its Dockerfile. A separate
+                               Cloud Run job, not part of the app
 docs/HANDOFF.md               design decisions, open items, verification log
 docs/ACCOUNTS.md              turning on Google sign-in, approving and suspending customers
 docs/DATABASE.md              moving the live database from Cloud SQL to Neon's free plan
+docs/BACKUPS.md               the nightly backup: setting it up, checking it, restoring from it
 docs/SETUP.md                 bring-your-own-key walkthrough — Groq (free) / Perplexity (paid)
 ```
 
@@ -1095,6 +1098,8 @@ scripts/verify_postgres_store.py  store_postgres.py against a REAL local Postgre
                                    zero-setup; skips cleanly (exit 0) if none is reachable
 scripts/verify_copy_database.py   copy_database.py moves everything or nothing (needs a Postgres,
                                    like the one above)
+scripts/verify_backup.py          the nightly backup restores, or fails loudly (needs a Postgres, the
+                                   Postgres 16 tools and gpg; skips without them)
 scripts/verify_byok_visitor.py    anonymous self-funded research: opt-in, key-scoped, never persisted;
                                    also Model Court: session gate, dual-key, graceful degradation
 ```
@@ -1202,6 +1207,27 @@ Whoever waits on the database makes everybody wait.
   the database breaks that.
 - **`psycopg2.ProgrammingError` on connect quotes the whole address, password
   included.** Never log or print it.
+
+## Nightly backups
+
+`ops/backup/argus-backup.sh` runs as its own Cloud Run job. Owner steps:
+`docs/BACKUPS.md`. Check a change with `verify_backup.py`.
+
+- **A file is stored only after it was opened again and restored** into a
+  throwaway Postgres. Keep that order: dump, encrypt, rehearse, copy, compare,
+  signal.
+- **The tools' own error text is thrown away on purpose.** `pg_dump` names the
+  server and `pg_restore` quotes the row it stopped at, and the output goes to a
+  log. The script says which step failed, in one sentence.
+- **The image has no `/backups` folder, and the script never makes one.** Without
+  the mounted bucket it must fail, not store a file in a container that is about
+  to go.
+- **`gpg --decrypt` accepts a file that was never encrypted,** whatever the
+  passphrase, so the script asks for `DECRYPTION_OKAY`, not only exit code 0.
+- **A new table with sign-ins or tokens** has to be left out of a restore, like
+  `sessions` and `user_sessions`.
+- **Moving to a newer Postgres** means changing the image and the `PATH` line in
+  the script first: `pg_dump` refuses a server newer than itself.
 
 ## Database sleep (DB_AUTOSLEEP) — opt-in, Cloud Run + Cloud SQL only
 

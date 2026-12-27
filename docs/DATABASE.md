@@ -175,6 +175,7 @@ cannot start without it. Neon shows your usage on the project page. The paid pla
 has no monthly fee: at the smallest size it costs about $0.03 for each hour awake,
 or about $19 for a whole month without a break.
 
-**Backups:** `copy_database.py` also makes a full copy into a second, empty Neon
-project: give it the live address as the old one. Do that before anything risky,
-and regularly once you have customers.
+**Backups:** Neon can undo only the last 6 hours, so set up the nightly copy in
+[`BACKUPS.md`](BACKUPS.md). Before anything risky, `copy_database.py` also makes a
+full copy into a second, empty Neon project: give it the live address as the old
+one.
