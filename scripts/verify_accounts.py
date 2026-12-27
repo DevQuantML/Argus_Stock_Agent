@@ -18,6 +18,7 @@ Run:  python scripts/verify_accounts.py
 Exit: 0 all passed, 1 any failed
 """
 import base64
+import calendar
 import json
 import os
 import re
@@ -34,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 # load_dotenv() refills a missing name from .env but leaves a present one alone.
 for _name in ("PERPLEXITY_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
               "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALLOW_BYOK_VISITORS",
-              "ACCOUNTS_OPEN", "DB_AUTOSLEEP"):
+              "ACCOUNTS_OPEN", "DB_AUTOSLEEP", "DB_LAZY_START"):
     os.environ[_name] = ""
 os.environ["ARGUS_DB"] = str(Path(tempfile.mkdtemp(prefix="argus-accounts-")) / "a.db")
 os.environ["TRUST_PROXY"] = "0"
@@ -73,6 +74,7 @@ def main():
     google(api, accounts, store)
     separation(api, accounts, store)
     account_routes(api, accounts, store)
+    deletions(api, accounts, store)
     queues(api, store)
     unstorable(api, store)
     limits(api, store)
@@ -599,6 +601,76 @@ def account_routes(api, accounts, store):
     check("...and is gone from the list",
           "carl@example.com" in [a["email"] for a in owner.get("/api/admin/accounts").json()["accounts"]], False)
     check("...without touching anyone else", bob.get("/api/positions").json(), bobs)
+
+
+def deletions(api, accounts, store):
+    """A restored backup brings a deleted customer back, so the owner has to know whom to remove."""
+    import urllib.error
+    from fastapi.testclient import TestClient
+    from tools import google_login
+    section("7b. a deletion is recorded")
+    logs, telegrams, telegram_works = [], [], True
+
+    class Capture(api.logging.Handler):
+        def emit(self, record):
+            logs.append(record.getMessage())
+
+    def telegram(request, timeout=None):
+        telegrams.append((urlsplit(request.full_url).hostname, json.loads(request.data)["text"]))
+        if not telegram_works:
+            raise urllib.error.URLError("harness: Telegram is down")
+
+    def join(who):
+        """Signed in, with Telegram listening from here on: (browser, account number)."""
+        google_login.urllib.request.urlopen = fake = FakeGoogle()
+        approve(store, f"{who}@example.com")
+        browser = TestClient(api.app)
+        sign_in(browser, fake, f"g-{who}", f"{who}@example.com", f"{who.title()} Surname")
+        number = next(a["id"] for a in accounts.list_accounts() if a["email"] == f"{who}@example.com")
+        google_login.urllib.request.urlopen = telegram       # one urllib for both
+        logs.clear()
+        telegrams.clear()
+        return browser, number
+
+    handler = Capture()
+    api.logger.addHandler(handler)
+    os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"] = "harness-token", "1"
+    try:
+        erin, number = join("erin")
+        check("deleting an account answers as before", erin.delete("/api/account").json(), {"ok": True})
+        check("the owner gets exactly one Telegram message", [h for h, _ in telegrams], ["api.telegram.org"])
+        text = telegrams[0][1] if telegrams else ""
+        when = re.fullmatch(rf"A customer deleted their account: {number}\. If you ever restore a backup "
+                            r"older than (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC, delete it again\.", text)
+        check("...with the account number and when", bool(when), True)
+        check("...which is now, in UTC",
+              bool(when) and abs(time.time() - calendar.timegm(
+                  time.strptime(when[1], "%Y-%m-%d %H:%M:%S"))) < 60, True)
+        check("...and one line in the log", [m for m in logs if number in m], [text])
+        check("neither names the person",
+              [w for w in ("erin", "surname", "@") if w in (text + " ".join(logs)).lower()], [])
+
+        # Two tabs: the second passes the sign-in check just before the first deletes.
+        finn, number = join("finn")
+        real_user = accounts.session_user
+        accounts.session_user = lambda token: {"id": number, "email": "finn@example.com", "name": "Finn"}
+        accounts.delete_account(number)
+        check("deleting an account that is already gone answers the same",
+              finn.delete("/api/account").json(), {"ok": True})
+        accounts.session_user = real_user
+        check("...and records nothing", (telegrams, [m for m in logs if number in m]), ([], []))
+
+        gail, number = join("gail")
+        telegram_works = False
+        r = gail.delete("/api/account")
+        check("a Telegram that fails was asked", len(telegrams), 1)
+        check("...and changes nothing for the customer",
+              (r.status_code, r.json(), gail.get("/api/session").json()["authenticated"]),
+              (200, {"ok": True}, False))
+        check("...or for the log", len([m for m in logs if number in m]), 1)
+    finally:
+        os.environ["TELEGRAM_BOT_TOKEN"] = os.environ["TELEGRAM_CHAT_ID"] = ""
+        api.logger.removeHandler(handler)
 
 
 def queues(api, store):

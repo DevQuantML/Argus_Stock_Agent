@@ -40,7 +40,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -88,7 +88,7 @@ import accounts
 import db_power
 import store
 from config import BRENT_LEVELS, GEO_EVENT_LIBRARY, GEO_TRANSMISSION
-from db_power import DatabaseUnavailable
+from db_power import DatabaseUnavailable, DatabaseUnreachable
 from tools import fx, google_login
 from tools.hr_key import derive_hr_key, hr_key_ok
 from tools.notify import notify_telegram, start_telegram_reply_listener
@@ -257,6 +257,19 @@ async def _database_waking(_request: Request, exc: DatabaseUnavailable):
         content={"error": "ARGUS's database is waking up — this can take up to 10 minutes.",
                  "code": "db_waking", "retry_after": exc.retry_after},
         headers={"Retry-After": str(exc.retry_after), "X-Argus-DB": "waking"},
+    )
+
+
+@app.exception_handler(DatabaseUnreachable)
+async def _database_unreachable(_request: Request, exc: DatabaseUnreachable):
+    """The database is away and nothing has been asked to start it. No X-Argus-DB
+    here: it would make the browser retry for 12 minutes under "waking up"."""
+    return JSONResponse(
+        status_code=503,
+        content={"error": "ARGUS cannot reach its database right now. Prices, charts and news "
+                          "still work. Please try again in a few minutes.",
+                 "code": "db_unreachable", "retry_after": exc.retry_after},
+        headers={"Retry-After": str(exc.retry_after)},
     )
 
 
@@ -816,7 +829,11 @@ def _unauthorized_detail(request: Request) -> dict:
     return {"error": "unauthorized"}
 
 
-async def require_auth(
+# These three read the session from the database, which can take seconds when it is
+# away. Not `async`, so that they wait in a thread of their own and not on the
+# event loop, where every other visitor would wait with them.
+
+def require_auth(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -859,7 +876,7 @@ async def require_auth(
     raise HTTPException(status_code=401, detail=_unauthorized_detail(request))
 
 
-async def require_owner(
+def require_owner(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -901,7 +918,7 @@ async def require_owner(
     raise HTTPException(status_code=401, detail=_unauthorized_detail(request))
 
 
-async def require_session(
+def require_session(
     request: Request,
     x_agent_key: str = Header(default=None, alias="X-Agent-Key"),
 ) -> AuthCtx:
@@ -2397,12 +2414,19 @@ def auth_google_callback(request: Request, background_tasks: BackgroundTasks,
 
 
 @app.delete("/api/account")
-def api_account_delete(response: Response, ctx: AuthCtx = Depends(require_session)):
+def api_account_delete(response: Response, background_tasks: BackgroundTasks,
+                       ctx: AuthCtx = Depends(require_session)):
     """Erase the signed-in customer's account and everything in it."""
     if not ctx.is_user:
         return JSONResponse(status_code=403, content={
             "error": "only an account made with Google can be deleted here"})
-    accounts.delete_account(ctx.user_id)
+    if accounts.delete_account(ctx.user_id):
+        # A restored backup brings the account back, so the owner needs a record of
+        # it outside the database: the number only, never who it was.
+        text = (f"A customer deleted their account: {ctx.user_id}. If you ever restore a backup older "
+                f"than {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC, delete it again.")
+        logger.warning(text)         # the lowest level that this project's log shows
+        background_tasks.add_task(notify_telegram, text)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return {"ok": True}
 
@@ -2555,6 +2579,8 @@ def _handle_telegram_reply(text: str) -> None:
             f"Approved {req['email']}.\nKey: {raw}\nExpires: {expires.isoformat()}\n"
             "Shown once, here — deliver it to them yourself."
         )
+    except DatabaseUnreachable:
+        notify_telegram("ARGUS cannot reach its database right now — reply again in a few minutes.")
     except DatabaseUnavailable:
         # The store call itself already asked Cloud SQL to start.
         notify_telegram("ARGUS's database is asleep and waking up — "

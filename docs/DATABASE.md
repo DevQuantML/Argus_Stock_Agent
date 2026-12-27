@@ -119,9 +119,18 @@ Secrets**.
   to that secret instead, and make sure the service uses the latest one.
 - Remove `DB_AUTOSLEEP`, `DB_AUTOSLEEP_INSTANCE`, `DB_IDLE_MINUTES` and
   `IDLE_CHECK_TOKEN`. They control the old database.
+- Add `DB_LAZY_START` with the value `1`. ARGUS then connects when somebody first
+  needs the database, not when it starts. While Neon cannot be reached, the site
+  stays up for visitors who are not signed in.
 
-Press **Deploy**. If the address is wrong, the new revision fails to start and the
-site keeps running on the old one.
+Press **Deploy**.
+
+**What `DB_LAZY_START` costs you:** a wrong address no longer stops a deploy.
+ARGUS still refuses to start when the address is not written like one, and the
+site then keeps running on the old revision. But an address that only looks right,
+such as one with an old password, goes live. So **sign in after every deploy to
+check.** If ARGUS says that it cannot reach its database, or could not check
+whether you are signed in, correct `DATABASE_URL` and deploy again.
 
 **Check it:** open the site. You should still be signed in, with your holdings
 there. Leave it alone for ten minutes, then reload. It should come up in a few
@@ -170,10 +179,13 @@ Checked 26 December 2026 at <https://neon.com/docs/introduction/plans>.
 Only signed-in people use up running time. A visitor who has not signed in never
 touches the database, even with the page open all day.
 
-**If the hours run out**, the database stops until the next month, and ARGUS
-cannot start without it. Neon shows your usage on the project page. The paid plan
-has no monthly fee: at the smallest size it costs about $0.03 for each hour awake,
-or about $19 for a whole month without a break.
+**If the hours run out**, the database stops until the next month. With
+`DB_LAZY_START=1` the site stays up: prices, charts and news still work, but nobody
+can sign in or see their portfolio. Without that setting ARGUS cannot start at
+all, and every restart wakes the database and uses up some of the hours. Neon
+shows your usage on the project page. The paid plan has no monthly fee: at the
+smallest size it costs about $0.03 for each hour awake, or about $19 for a whole
+month without a break.
 
 **Backups:** `copy_database.py` also makes a full copy into a second, empty Neon
 project: give it the live address as the old one. Do that before anything risky,

@@ -44,6 +44,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -56,7 +57,7 @@ import psycopg2.extras
 import accounts
 import db_power
 from config import MY_PORTFOLIO, WATCHLIST
-from db_power import DatabaseUnavailable
+from db_power import DatabaseUnavailable, DatabaseUnreachable
 from tools.validator import validate_ticker
 
 logger = logging.getLogger(__name__)
@@ -209,12 +210,18 @@ _now = lambda: datetime.now(timezone.utc).isoformat()
 #
 # What DB_AUTOSLEEP alone changes: a database that cannot be reached raises
 # DatabaseUnavailable, which the browser retries, and activity is recorded.
+#
+# What DB_LAZY_START alone changes: start-up makes no connection, a database
+# that cannot be reached raises DatabaseUnreachable, and a failed attempt to
+# connect answers everybody for the next _RETRY_AFTER_FAILURE seconds.
 
 _last_ok = 0.0        # monotonic time _conn was last confirmed usable
 _last_touch = 0.0     # monotonic time the last_active marker was last written
 _seed_done = False    # config seed data applied on THIS process's first connect
 _PING_AFTER = 20.0    # re-check a connection that has been idle this long
 _TOUCH_EVERY = 60.0   # write the last_active marker at most this often
+_down_until = 0.0     # monotonic time before which connecting is not tried again
+_RETRY_AFTER_FAILURE = 10.0
 
 # Whoever waits here holds _lock, and so does everyone behind them.
 _LIMITS = {
@@ -224,6 +231,44 @@ _LIMITS = {
     # a request for about 15 minutes. Has no effect on a Unix socket.
     "tcp_user_timeout": 3000,
 }
+
+
+def lazy_start() -> bool:
+    """DB_LAZY_START mode: connect when something needs the database, not at
+    start-up. DB_AUTOSLEEP has its own answer to a missing database and wins."""
+    return (os.getenv("DB_LAZY_START") == "1" and bool(DATABASE_URL)
+            and not db_power.enabled())
+
+
+def _bad_address() -> RuntimeError:
+    # Raise it `from None`: psycopg2 quotes the whole address, password included,
+    # and api.py writes a failed start-up to the log.
+    return RuntimeError("DATABASE_URL is not a valid Postgres address (postgresql://...)")
+
+
+def _check_address() -> None:
+    """Refuse a malformed DATABASE_URL without using the network."""
+    try:
+        parts = psycopg2.extensions.parse_dsn(DATABASE_URL)
+    except psycopg2.ProgrammingError:
+        raise _bad_address() from None
+    # Part of a password that has a / or an @ in it is read as the port or host.
+    if "@" in parts.get("host", "") or not re.fullmatch(r"[\d,]*", parts.get("port", "")):
+        raise _bad_address()
+
+
+def _refuse_while_down() -> None:
+    if time.monotonic() < _down_until:
+        raise DatabaseUnreachable()
+
+
+def _not_reached() -> DatabaseUnreachable:
+    """An attempt to connect has failed in DB_LAZY_START mode. Raise it `from
+    None`, and log no more than this: psycopg2's own words name the address."""
+    global _down_until
+    _down_until = time.monotonic() + _RETRY_AFTER_FAILURE
+    logger.warning("the database could not be reached — check it, and DATABASE_URL")
+    return DatabaseUnreachable()
 
 
 def _open():
@@ -242,10 +287,7 @@ def _open():
                 raise
             time.sleep(0.5)
         except psycopg2.ProgrammingError:
-            # psycopg2 quotes the whole address here, password included, and
-            # api.py writes a failed start-up to the log.
-            raise RuntimeError("DATABASE_URL is not a valid Postgres address "
-                               "(postgresql://...)") from None
+            raise _bad_address() from None
 
 
 def _reset_conn() -> None:
@@ -290,11 +332,14 @@ def _connect():
                 "this module should only ever be reached via the "
                 "sys.modules seam in api.py, which only fires when it is."
             )
+        _refuse_while_down()     # for those who waited for _lock during a failed attempt
         try:
             conn = _open()
         except psycopg2.OperationalError as exc:
             if db_power.enabled():
                 raise DatabaseUnavailable() from exc
+            if lazy_start():
+                raise _not_reached() from None
             raise
         conn.autocommit = False
         try:
@@ -340,6 +385,8 @@ def _connect():
                 pass
             if db_power.enabled():
                 raise DatabaseUnavailable() from exc
+            if lazy_start():
+                raise _not_reached() from None
             raise
         _conn = conn
     _last_ok = time.monotonic()
@@ -366,6 +413,7 @@ def _touch(conn) -> None:
 
 @contextmanager
 def _txn_locked():
+    _refuse_while_down()
     with _lock:
         conn = _connect()
         try:
@@ -381,6 +429,10 @@ def _txn_locked():
                 _reset_conn()
                 if db_power.enabled():
                     raise DatabaseUnavailable() from exc
+                if lazy_start():
+                    # Not held against the next caller: one lost connection does
+                    # not mean that a new one would fail.
+                    raise DatabaseUnreachable() from None
                 raise
             _safe_rollback(conn)
             raise
@@ -547,7 +599,12 @@ def bootstrap() -> None:
     that found the database asleep.)
 
     In DB_AUTOSLEEP mode this raises DatabaseUnavailable when the database is
-    stopped; api.py treats that as non-fatal at start-up."""
+    stopped; api.py treats that as non-fatal at start-up. In DB_LAZY_START mode
+    it only checks the form of the address, and the first call that needs the
+    database does the rest."""
+    if lazy_start():
+        _check_address()
+        return
     with _lock:
         _connect()
 

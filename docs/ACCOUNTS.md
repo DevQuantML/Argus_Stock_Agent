@@ -87,6 +87,17 @@ so for up to 30 days, unless you SUSPEND them.
 - Arrange database backups (Neon's free plan keeps only six hours), and decide how
   long they are kept. DELETE MY ACCOUNT erases the live copy at once; backups lose
   it when they expire.
+- Keep the notes about deleted accounts. Each deletion puts one line in the server
+  log, and sends it to you on Telegram if that is set up: the account number and
+  the time, not who it was. A backup from before that time brings the account back,
+  so after restoring one, delete the account again. Put the number in both places
+  below and run this in the restored database (at Neon: **SQL Editor**).
+
+  ```sql
+  DELETE FROM access_requests WHERE email_norm IN
+    (SELECT unnest(ARRAY[email_norm, lower(email)]) FROM users WHERE id = 'ACCOUNT-NUMBER');
+  DELETE FROM users WHERE id = 'ACCOUNT-NUMBER';
+  ```
 - Publish terms and a privacy page. The in-app wording is in
   `static/js/copy.js`; if you store or send anything new, update it there.
 
